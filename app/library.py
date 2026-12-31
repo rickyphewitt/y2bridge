@@ -1,0 +1,194 @@
+"""Pure rules: the music model, device paths, transcoding, missing information and sync plans."""
+import re
+from dataclasses import dataclass, field
+
+MUSIC_ROOT = "SD Card/Music"
+BITRATE_LIMIT = 320_000
+MAX_FILE_BYTES = 2**31 - 1
+PLAYABLE = {"mp3", "flac", "wav", "aiff", "aif", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac"}
+PLAYABLE_CODECS = {"", "mp3", "flac", "vorbis", "opus", "alac", "aac"}
+UNKNOWN_ARTIST = "Unknown Artist"
+UNKNOWN_ALBUM = "Unknown Album"
+
+
+@dataclass
+class Song:
+    id: str
+    title: str
+    artist: str
+    album_artist: str
+    album: str
+    album_id: str
+    track: int | None
+    disc: int | None
+    year: int | None
+    genre: str
+    path: str
+    container: str
+    codec: str
+    bitrate: int
+    size: int
+    duration: float
+    source_sig: str = ""
+    missing: list[str] = field(default_factory=list)
+    # The values Emby holds, without the placeholders used for display.
+    tag_values: dict[str, str] = field(default_factory=dict)
+    cover_id: str | None = None
+    artist_id: str | None = None
+
+    @property
+    def extension(self) -> str:
+        name = self.path.rsplit("/", 1)[-1]
+        return name.rsplit(".", 1)[-1].lower() if "." in name else self.container
+
+
+@dataclass
+class Upload:
+    song: Song
+    path: str
+    replaces: list[str]
+
+
+def needs_transcode(song: Song) -> bool:
+    codec_ok = song.codec in PLAYABLE_CODECS or song.codec.startswith("pcm")
+    return song.bitrate > BITRATE_LIMIT or song.extension not in PLAYABLE or not codec_ok
+
+
+def estimated_size(song: Song) -> int:
+    return int(song.duration * BITRATE_LIMIT / 8) if needs_transcode(song) else song.size
+
+
+def missing_fields(values: dict, has_cover: bool) -> list[str]:
+    names = ("title", "artist", "album", "track", "year", "genre")
+    missing = [name for name in names if not values.get(name)]
+    if not has_cover:
+        missing.append("cover")
+    return missing
+
+
+def safe_name(text: str, fallback: str = "_") -> str:
+    """A single path segment that the FAT file system on the SD card accepts."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", text or "").strip()
+    cleaned = cleaned[:100].rstrip(". ")
+    return cleaned or fallback
+
+
+def _with_id(path: str, song_id: str) -> str:
+    stem, extension = path.rsplit(".", 1)
+    return f"{stem} ({safe_name(song_id)}).{extension}"
+
+
+def target_paths(songs: list[Song]) -> dict[str, str]:
+    """Device path for each song. Stable for a given library, and unique even ignoring case."""
+    discs: dict[str, set[int]] = {}
+    for song in songs:
+        discs.setdefault(song.album_id, set()).add(song.disc or 1)
+    paths: dict[str, str] = {}
+    taken: set[str] = set()
+    for song in sorted(songs, key=lambda s: s.id):
+        number = f"{song.track:02d}" if song.track is not None else ""
+        if len(discs[song.album_id]) > 1:
+            number = f"{song.disc or 1}-{number or '00'}"
+        stem = safe_name(f"{number} {song.title}".strip())
+        folder = (f"{MUSIC_ROOT}/{safe_name(song.album_artist, UNKNOWN_ARTIST)}/"
+                  f"{safe_name(song.album, UNKNOWN_ALBUM)}")
+        extension = "mp3" if needs_transcode(song) else song.extension
+        path = f"{folder}/{stem}.{extension}"
+        if path.casefold() in taken:
+            path = _with_id(path, song.id)
+        taken.add(path.casefold())
+        paths[song.id] = path
+    return paths
+
+
+def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, files: set[str]) -> list[Upload]:
+    """Songs that are not on the device in their current form.
+
+    `record` maps device path to its entry and `files` holds every file now on the device. A file on the
+    device that this app did not send is never overwritten.
+    """
+    by_id: dict[str, list[str]] = {}
+    for path, entry in record.items():
+        if entry.get("kind") == "song":
+            by_id.setdefault(entry["id"], []).append(path)
+    ours = {p.casefold(): e.get("id") for p, e in record.items()}
+    foreign = {p.casefold() for p in files if p not in record}
+    uploads = []
+    for song in selected:
+        sent = by_id.get(song.id, [])
+        if any(p in files and record[p].get("source") == song.source_sig for p in sent):
+            continue
+        target = targets[song.id]
+        key = target.casefold()
+        if key in foreign or ours.get(key, song.id) != song.id:
+            target = _with_id(target, song.id)
+        uploads.append(Upload(song, target, [p for p in sent if p.casefold() != target.casefold()]))
+    return uploads
+
+
+def sent_songs(record: dict, files: set[str]) -> dict[str, list[str]]:
+    """Song id to the recorded paths that still exist on the device."""
+    found: dict[str, list[str]] = {}
+    for path, entry in record.items():
+        if entry.get("kind") == "song" and path in files:
+            found.setdefault(entry["id"], []).append(path)
+    return found
+
+
+def is_audio(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    # Files starting with a dot are leftovers such as macOS "._" companions.
+    return not name.startswith(".") and name.rsplit(".", 1)[-1].lower() in PLAYABLE
+
+
+def _plain(text: str) -> str:
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+
+def guess_songs(paths: list[str], songs: list[Song]) -> dict[str, str]:
+    """For each hand-copied file, the one song it most likely is.
+
+    The title must end the file name, and the artist or album must appear in the path. Files that fit two
+    songs equally well get no guess, so that the user chooses.
+    """
+    titles: dict[str, list[Song]] = {}
+    for song in songs:
+        if _plain(song.title):
+            titles.setdefault(_plain(song.title), []).append(song)
+    guesses = {}
+    for path in paths:
+        stem = _plain(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+        whole = _plain(path)
+        scored = []
+        for start in range(len(stem)):
+            for song in titles.get(stem[start:], []):
+                score = sum(bool(_plain(t)) and _plain(t) in whole for t in (song.album_artist, song.album))
+                if score:
+                    scored.append((score, len(stem) - start, song.id))
+        scored.sort(reverse=True)
+        if scored and (len(scored) == 1 or scored[0][:2] != scored[1][:2]):
+            guesses[path] = scored[0][2]
+    return guesses
+
+
+def card_files(record: dict, files: set[str], songs: list[Song]) -> list[dict]:
+    """Every file on the card with how it relates to the sync.
+
+    `state` is "synced" for a song still in Emby, "cover" for a picture the app sent, and "other" for the
+    rest. Only "other" audio files carry a guess.
+    """
+    known = {s.id for s in songs}
+    listed = []
+    for path in sorted(files):
+        entry = record.get(path, {})
+        if entry.get("kind") == "song" and entry.get("id") in known:
+            listed.append({"path": path, "state": "synced", "id": entry["id"]})
+        elif entry.get("kind") == "cover":
+            listed.append({"path": path, "state": "cover", "id": None})
+        else:
+            listed.append({"path": path, "state": "other", "id": None, "audio": is_audio(path)})
+    loose = [f["path"] for f in listed if f["state"] == "other" and f["audio"]]
+    guesses = guess_songs(loose, songs)
+    for item in listed:
+        item["guess"] = guesses.get(item["path"])
+    return listed

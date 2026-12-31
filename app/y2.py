@@ -1,0 +1,163 @@
+"""Client for the Classy web server on the player."""
+import http.client
+import ipaddress
+import json
+import socket
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from .library import MUSIC_ROOT
+
+RECORD_DIR = "SD Card"
+RECORD_NAME = "y2bridge-record.json"
+RECORD_PATH = f"{RECORD_DIR}/{RECORD_NAME}"
+# The name used before the project was renamed. It is read, then replaced at the next write.
+OLD_RECORD_PATH = f"{RECORD_DIR}/classyipod-record.json"
+RECORD_PATHS = {RECORD_PATH, OLD_RECORD_PATH}
+UNREACHABLE = ("Cannot reach the Y2. On the player turn on Settings > Connectivity > Web Server, "
+               "and check that the SD card is in.")
+
+
+class Y2Error(Exception):
+    pass
+
+
+class Y2Full(Y2Error):
+    """The SD card has no room, so further uploads would fail too."""
+
+
+def player_url(text: str) -> str:
+    """The address typed by the user, accepted only when it is a machine on the local network.
+
+    The server connects wherever this points, so anything but a private address is refused. The returned
+    address holds the number that was checked, so a name cannot resolve differently later.
+    """
+    text = text.strip()
+    try:
+        parts = urlsplit(text if "//" in text else f"//{text}", scheme="http")
+        port = parts.port or 8080
+        if parts.scheme != "http" or not parts.hostname or parts.username or parts.path not in ("", "/"):
+            raise ValueError
+        address = ipaddress.ip_address(socket.getaddrinfo(parts.hostname, port, socket.AF_INET)[0][4][0])
+    except (ValueError, OSError) as error:
+        raise ValueError("Enter the address on the Y2 Web Server screen, like 192.168.1.50:8080") from error
+    if not address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified:
+        raise ValueError("The Y2 must be on your home network")
+    return f"http://{address}:{port}"
+
+
+class Y2Client:
+    def __init__(self, url: str, timeout: float = 120):
+        parts = urlsplit(url)
+        self._host, self._port = parts.hostname, parts.port or 8080
+        self._timeout = timeout
+
+    def _request(self, method: str, path: str, body=None, length: int = 0) -> tuple[int, bytes]:
+        connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        try:
+            headers = {"Content-Length": str(length), "Connection": "close"}
+            try:
+                connection.request(method, path, body=body, headers=headers)
+            except ConnectionError:
+                # The player answers a failed upload and hangs up without reading the rest, so its
+                # reason is still waiting to be read. With no connection at all this raises again below.
+                if connection.sock is None:
+                    raise
+            response = connection.getresponse()
+            return response.status, response.read()
+        except (OSError, http.client.HTTPException) as error:
+            raise Y2Error(UNREACHABLE) from error
+        finally:
+            connection.close()
+
+    def _checked(self, method: str, path: str, body=None, length: int = 0) -> bytes:
+        status, data = self._request(method, path, body, length)
+        if status != 200:
+            if b"ENOSPC" in data:
+                raise Y2Full("The SD card on the Y2 is full. Remove some files, then retry.")
+            raise Y2Error(f"The Y2 refused the request ({status}): {data[:200].decode(errors='replace')}")
+        return data
+
+    def list(self, folder: str) -> list[dict]:
+        try:
+            return json.loads(self._checked("GET", f"/api/list?dir={quote(folder, safe='')}"))
+        except ValueError as error:
+            raise Y2Error("The Y2 sent a folder list that cannot be read") from error
+
+    def files(self, folder: str = MUSIC_ROOT) -> set[str]:
+        """Every file below `folder`."""
+        found: set[str] = set()
+        pending = [folder]
+        while pending:
+            current = pending.pop()
+            for entry in self.list(current):
+                path = f"{current}/{entry['name']}"
+                if entry["isDir"]:
+                    pending.append(path)
+                else:
+                    found.add(path)
+        return found
+
+    def size(self, path: str) -> int:
+        """A file's length. The player has no call for this, so ask for the file and read only the headers."""
+        connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        try:
+            connection.request("GET", f"/api/file?path={quote(path, safe='')}", headers={"Connection": "close"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise Y2Error(f"Cannot read the size of {path} ({response.status})")
+            return int(response.getheader("Content-Length", "0"))
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            raise Y2Error(UNREACHABLE) from error
+        finally:
+            connection.close()
+
+    def used_bytes(self, record: dict) -> int:
+        """The total size of every file on the SD card. Sizes of files this app sent come from the record."""
+        return sum(record[p]["size"] if "size" in record.get(p, {}) else self.size(p)
+                   for p in self.files(RECORD_DIR))
+
+    def check(self) -> None:
+        """Fails when the player or its SD card is not there."""
+        self.list(RECORD_DIR)
+
+    def upload(self, path: str, source: Path | bytes) -> None:
+        folder, name = path.rsplit("/", 1)
+        url = f"/api/upload?dir={quote(folder, safe='')}&name={quote(name, safe='')}"
+        if isinstance(source, bytes):
+            self._checked("POST", url, source, len(source))
+        else:
+            with source.open("rb") as stream:
+                self._checked("POST", url, stream, source.stat().st_size)
+
+    def delete_file(self, path: str) -> None:
+        self._checked("POST", f"/api/delete?path={quote(path, safe='')}")
+
+    def prune(self, path: str) -> None:
+        """Removes the folders above a deleted file that are now empty."""
+        folder = path.rsplit("/", 1)[0]
+        # The player deletes folders recursively, so each one is listed right before its removal.
+        while folder.startswith(MUSIC_ROOT + "/") and not self.list(folder):
+            self.delete_file(folder)
+            folder = folder.rsplit("/", 1)[0]
+
+    def read_record(self) -> dict:
+        for path in (RECORD_PATH, OLD_RECORD_PATH):
+            status, data = self._request("GET", f"/api/download?path={quote(path, safe='')}")
+            if status == 404:
+                continue
+            if status != 200:
+                raise Y2Error(f"Cannot read the record on the Y2 ({status})")
+            try:
+                files = json.loads(data)["files"]
+                if not isinstance(files, dict):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError) as error:
+                raise Y2Error(f"{path} is damaged. Delete it to start over.") from error
+            return files
+        return {}
+
+    def write_record(self, files: dict) -> None:
+        self.upload(RECORD_PATH, json.dumps({"version": 1, "files": files}).encode())
+        if any(entry["name"] == OLD_RECORD_PATH.rsplit("/", 1)[1] for entry in self.list(RECORD_DIR)):
+            self.delete_file(OLD_RECORD_PATH)

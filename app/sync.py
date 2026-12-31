@@ -1,0 +1,198 @@
+"""Sends and removes files on the player, one at a time, keeping the record on the SD card current."""
+import logging
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import mutagen
+
+from . import mp3, tags
+from .damaged import DamagedFiles
+from .emby import EmbyClient
+from .fixes import FixedCovers
+from .library import MAX_FILE_BYTES, Song, Upload, needs_transcode
+from .y2 import RECORD_DIR, RECORD_PATHS, Y2Client, Y2Full
+
+log = logging.getLogger("y2bridge")
+
+
+class Busy(Exception):
+    pass
+
+
+class Job:
+    """At most one background sync or removal at a time, with progress for the page."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.state = {"running": False, "done": 0, "total": 0, "current": "", "failures": [], "unsent": []}
+
+    def start(self, total: int, work) -> None:
+        with self._lock:
+            if self.state["running"]:
+                raise Busy("A sync is already running")
+            self.state = {"running": True, "done": 0, "total": total, "current": "", "failures": [], "unsent": []}
+
+        def run():
+            try:
+                work(self.state)
+            except Exception as error:
+                log.exception("Job stopped")
+                self.state["failures"].append({"item": self.state["current"], "error": str(error)})
+            finally:
+                self.state["running"] = False
+                self.state["current"] = ""
+
+        threading.Thread(target=run, daemon=True).start()
+
+
+class SourceDamaged(Exception):
+    """The source file plays for less time than it says it lasts."""
+
+    def __init__(self, plays: float, expected: float):
+        super().__init__(f"The source file is damaged: only {plays:.0f}s of {expected:.0f}s play. Rip it again.")
+        self.plays = plays
+
+
+def _transcode(song: Song, file: Path, emby: EmbyClient) -> None:
+    """Transcodes a song and checks that all of it arrived.
+
+    A connection that drops cuts the file at a different place each time, a damaged source at the same one.
+    So a short result is made a second time before the source is blamed.
+    """
+    lengths = []
+    for _ in range(2):
+        emby.transcode(song, file)
+        lengths.append(mp3.finish(file))
+        if not song.duration or lengths[-1] >= song.duration - max(3, song.duration * 0.02):
+            return
+    if lengths[0] > 0 and abs(lengths[0] - lengths[1]) < 1:
+        raise SourceDamaged(lengths[1], song.duration)
+    raise ValueError(f"Emby returned a cut off file: {lengths[1]:.0f}s of {song.duration:.0f}s, "
+                     f"{file.stat().st_size / 1e6:.1f} MB")
+
+
+def _cover(song: Song, emby: EmbyClient) -> bytes | None:
+    return emby.cover(song.cover_id) if song.cover_id else None
+
+
+def _prepare(song: Song, file: Path, emby: EmbyClient, covers: FixedCovers) -> None:
+    """Fetches the song from Emby and gives the copy the values Emby holds."""
+    if needs_transcode(song):
+        _transcode(song, file, emby)
+        tags.write(file, "mp3", song.tag_values, _cover(song, emby))
+        return
+    emby.download(song.id, file)
+    if file.stat().st_size != song.size:
+        raise ValueError(f"Emby returned a cut off file: {file.stat().st_size} of {song.size} bytes")
+    # An unchanged song is sent byte for byte, so write only what the file lacks.
+    try:
+        stored, _ = tags.read(file, song.extension)
+        stem = song.path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        values = tags.differences(stored, song.tag_values, stem)
+        cover = _cover(song, emby) if song.id in covers else None
+        if values or cover:
+            tags.write(file, song.extension, values, cover)
+    except (tags.TagError, mutagen.MutagenError) as error:
+        log.warning("Sending %s as it is, its tags cannot be written: %s", song.path, error)
+
+
+def _send(upload: Upload, emby: EmbyClient, y2: Y2Client, covers: FixedCovers, workdir: Path) -> int:
+    """Puts one song on the player and returns the number of bytes sent."""
+    file = workdir / "song"
+    try:
+        _prepare(upload.song, file, emby, covers)
+        size = file.stat().st_size
+        if size > MAX_FILE_BYTES:
+            raise ValueError("The file is larger than the player accepts")
+        y2.upload(upload.path, file)
+        return size
+    finally:
+        file.unlink(missing_ok=True)
+
+
+def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client, fixed: FixedCovers,
+             damaged: DamagedFiles) -> None:
+    # Songs leave this list once recorded, so whatever remains can be retried, also if the job stops early.
+    state["unsent"] = [upload.song.id for upload in uploads]
+    record = y2.read_record()
+    files = y2.files(RECORD_DIR)
+    covered: set[str] = set()
+    with tempfile.TemporaryDirectory() as workdir:
+        for upload in uploads:
+            song = upload.song
+            state["current"] = f"{song.album_artist} - {song.title}"
+            try:
+                size = _send(upload, emby, y2, fixed, Path(workdir))
+                record[upload.path] = {
+                    "kind": "song", "id": song.id, "size": size,
+                    "format": upload.path.rsplit(".", 1)[-1], "sent": int(time.time()),
+                    "source": song.source_sig,
+                }
+                files.add(upload.path)
+                y2.write_record(record)
+                state["unsent"].remove(song.id)
+                damaged.remove(song.id)
+                for old in upload.replaces:
+                    _delete(old, record, files, y2)
+                folder = upload.path.rsplit("/", 1)[0]
+                if folder not in covered:
+                    _send_folder_cover(folder, song, record, files, emby, y2)
+                    covered.add(folder)
+            except Y2Full as error:
+                log.warning("Stopped at %s: %s", song.path, error)
+                state["failures"].append({"item": state["current"], "error": str(error)})
+                break
+            except SourceDamaged as error:
+                log.warning("Damaged file %s: %s", song.path, error)
+                damaged.add(song, error.plays)
+                state["failures"].append({"item": state["current"], "error": str(error), "damaged": True})
+                state["unsent"].remove(song.id)  # Sending it again cannot work.
+            except Exception as error:
+                log.warning("Could not send %s: %s", song.path, error)
+                state["failures"].append({"item": state["current"], "error": str(error)})
+            state["done"] += 1
+
+
+def _send_folder_cover(folder: str, song: Song, record: dict, files: set[str],
+                       emby: EmbyClient, y2: Y2Client) -> None:
+    path = f"{folder}/cover.jpg"
+    if path in files and path not in record:
+        return  # Someone else's picture.
+    cover = _cover(song, emby)
+    if cover:
+        y2.upload(path, cover)
+        record[path] = {"kind": "cover", "id": song.album_id, "size": len(cover), "sent": int(time.time())}
+        files.add(path)
+        y2.write_record(record)
+
+
+def _delete(path: str, record: dict, files: set[str], y2: Y2Client) -> None:
+    if not path.startswith(RECORD_DIR + "/") or path in RECORD_PATHS:
+        raise ValueError("Only files on the SD card can be removed, and not the app's record")
+    if path in files:
+        y2.delete_file(path)
+        files.discard(path)
+    record.pop(path, None)
+    y2.write_record(record)
+    # Take along the cover this app sent, once no other file is left beside it.
+    folder = path.rsplit("/", 1)[0]
+    cover = f"{folder}/cover.jpg"
+    if record.get(cover, {}).get("kind") == "cover" and [f for f in files if f.startswith(folder + "/")] == [cover]:
+        _delete(cover, record, files, y2)
+    else:
+        y2.prune(path)
+
+
+def run_removal(state: dict, paths: list[str], y2: Y2Client) -> None:
+    record = y2.read_record()
+    files = y2.files(RECORD_DIR)
+    for path in paths:
+        state["current"] = path
+        try:
+            _delete(path, record, files, y2)
+        except Exception as error:
+            log.warning("Could not remove %s: %s", path, error)
+            state["failures"].append({"item": path, "error": str(error)})
+        state["done"] += 1

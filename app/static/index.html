@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>y2bridge</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="window">
+    <div class="titlebar"><h1>y2bridge</h1></div>
+    <header class="metal toolbar">
+      <div class="actions">
+        <button id="sync" class="primary">Send to Y2</button>
+        <button id="remove">Remove from Y2</button>
+      </div>
+      <div class="lcd">
+        <p id="message" role="status"></p>
+        <div id="progress" class="bar" role="progressbar" hidden><span></span></div>
+        <div id="failed" hidden>
+          <button id="retry">Retry failed</button>
+          <button id="errors">Show errors</button>
+        </div>
+        <p id="space"></p>
+        <div id="capacity" class="bar" role="img" hidden><span></span></div>
+      </div>
+      <input id="search" type="search" placeholder="Search" aria-label="Search">
+    </header>
+    <div class="body">
+      <nav class="sources" aria-label="Sources">
+        <h2>Source</h2>
+        <button class="source" data-view="library" aria-current="page">Library</button>
+        <button class="source" data-view="card">Y2 SD card</button>
+        <button class="source" data-view="damaged">Damaged files</button>
+        <figure id="artwork">
+          <figcaption class="art-title">Selected album</figcaption>
+          <div id="art-frame" class="art-frame"></div>
+          <figcaption id="art-caption"></figcaption>
+        </figure>
+      </nav>
+      <main>
+        <section id="view-library" class="view">
+          <div class="browser">
+            <div class="pane"><h3>Artist</h3><ul id="artists"></ul></div>
+            <div class="pane"><h3>Album</h3><ul id="albums"></ul></div>
+          </div>
+          <div class="table">
+            <div class="tr head" id="head"></div>
+            <div id="tracks" class="tracks"><div class="sizer"><div class="window-rows"></div></div></div>
+          </div>
+        </section>
+        <section id="view-card" class="view" hidden>
+          <div class="columns">Folders and files on the SD card</div>
+          <div id="card" class="rows"></div>
+        </section>
+        <section id="view-damaged" class="view" hidden>
+          <div class="columns">Files to rip again</div>
+          <ul id="damaged" class="rows"></ul>
+        </section>
+      </main>
+    </div>
+    <footer class="metal statusbar">
+      <button id="player">Y2 address</button>
+      <button id="reload">Reload</button>
+      <span id="count"></span>
+      <button id="save-list" hidden>Save list</button>
+      <button id="collapse" hidden>Collapse all</button>
+      <button id="match-all" hidden>Match all guesses</button>
+      <button id="remove-files" hidden>Remove ticked files</button>
+    </footer>
+  </div>
+  <dialog id="dialog"></dialog>
+  <script src="/static/app.js"></script>
+</body>
+</html>
