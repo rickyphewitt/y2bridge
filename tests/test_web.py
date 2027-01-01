@@ -3,12 +3,14 @@ import io
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fastapi import HTTPException
 
 from app import config, emby
-from app.y2 import player_url
+from app.y2 import RECORD_PATHS, Y2Client, player_url
+from tests.helpers import FakeY2
 
 ENVIRONMENT = {"EMBY_URL": "http://emby.test/", "EMBY_API_KEY": "key", "DATA_DIR": tempfile.gettempdir()}
 
@@ -111,6 +113,40 @@ class HostCheckTest(unittest.TestCase):
         listed = config.Config("http://e", "k", None, frozenset({"music.example.com"}))
         with mock.patch.object(main, "settings", listed):
             self.assertTrue(main.trusted_host("music.example.com:443"))
+
+
+class RemovalRouteTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        (root / "sd").mkdir()
+        self.fake = FakeY2(root / "sd")
+        self.addCleanup(self.fake.close)
+        self.y2 = Y2Client(self.fake.url)
+
+    def test_remove_refuses_either_record_before_deleting_any_file(self):
+        music = "SD Card/Music/a.mp3"
+        self.y2.upload(music, b"music")
+        for record in sorted(RECORD_PATHS):
+            with self.subTest(record=record):
+                self.y2.upload(record, b'{"version": 1, "files": {}}')
+                self.fake.requests.clear()
+                with self.assertRaises(HTTPException) as raised:
+                    main.remove(main.Paths(paths=[music, record]), self.y2)
+                self.assertEqual((raised.exception.status_code, raised.exception.detail),
+                                 (400, "The app's record cannot be removed"))
+                self.assertTrue({music, record}.issubset(self.y2.files("SD Card")))
+                self.assertNotIn("POST /api/delete", self.fake.requests)
+
+    def test_card_listing_hides_both_record_files(self):
+        music = "SD Card/Music/a.mp3"
+        self.y2.upload(music, b"music")
+        for record in RECORD_PATHS:
+            self.y2.upload(record, b'{"version": 1, "files": {}}')
+        with mock.patch.object(main, "songs", return_value={}):
+            listed = main.card(self.y2)["files"]
+        self.assertEqual([item["path"] for item in listed], [music])
 
 
 class RequestCheckTest(unittest.TestCase):

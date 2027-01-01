@@ -251,6 +251,8 @@ def remove_preview(body: Ids, y2: Y2Client = Depends(player)):
 
 @app.post("/api/remove")
 def remove(body: Paths, y2: Y2Client = Depends(player)):
+    if any(path in RECORD_PATHS for path in body.paths):
+        raise HTTPException(400, "The app's record cannot be removed")
     y2.check()
     files = y2.files(RECORD_DIR) - RECORD_PATHS
     unknown = [p for p in body.paths if p not in files]

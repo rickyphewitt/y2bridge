@@ -20,6 +20,15 @@ let damagedList = [];
 const cardSelected = new Set();
 let y2Address = "";
 let embyServer = null;
+let currentView = "library";
+
+const VIEW_NAMES = { library: "Library", card: "SD card", damaged: "Damaged files" };
+
+function removalTarget(view, songIds, cardPaths) {
+  return view === "card"
+    ? { page: VIEW_NAMES[view], ids: [], paths: [...cardPaths] }
+    : { page: VIEW_NAMES[view], ids: [...songIds], paths: null };
+}
 
 // Remembered in the browser only, to save typing next time.
 const stored = () => { try { return localStorage.getItem("y2Address") || ""; } catch { return ""; } };
@@ -78,18 +87,34 @@ function api(url, body) {
   });
 }
 
-const say = (text) => { $("#message").textContent = text; };
+function say(text, kind = "info") {
+  const message = $("#message");
+  message.textContent = kind === "info" || !text ? text : `⚠ ${text}`;
+  message.className = text ? kind : "";
+  message.setAttribute("role", kind === "info" ? "status" : "alert");
+  const lcd = message.closest(".lcd");
+  lcd.classList.remove("warning-flash");
+  if (kind === "warning" && text) {
+    void lcd.offsetWidth;
+    lcd.classList.add("warning-flash");
+  }
+}
+
+function warnNothingTicked() {
+  say(`Nothing is ticked on the ${VIEW_NAMES[currentView]} page`, "warning");
+}
+
 // Errors show inside the dialog when one is open, since it covers the page.
 const guard = (action) => async (...args) => {
   try {
     await action(...args);
   } catch (error) {
-    say(error.message);
+    say(error.message, "error");
     if ($("#dialog").open) window.alert(error.message);
   }
 };
 
-const ACTIONS = ["#sync", "#remove", "#retry", "#reload", "#remove-files", "#match-all"];
+const ACTIONS = ["#sync", "#remove", "#retry", "#reload", "#match-all"];
 
 // percent is null while the length of the wait is unknown.
 function progress(percent) {
@@ -345,7 +370,7 @@ async function load(reload = false) {
   [...selected].filter((id) => !known.has(id)).forEach((id) => selected.delete(id));
   lastTicked = null;
   render();
-  say(data.device_error || `${songs.length} songs in Emby`);
+  say(data.device_error || `${songs.length} songs in Emby`, data.device_error ? "error" : "info");
   // Not awaited: adding up a full card takes a while.
   if (data.device_error) {
     $("#space").textContent = "";
@@ -497,10 +522,11 @@ async function watch() {
   showFailures(state);
   const full = state.failures.find((f) => f.error.includes("is full"));
   const damaged = state.failures.filter((f) => f.damaged).length;
-  say(full ? `Stopped after ${state.done} of ${state.total}. ${full.error}`
+  const summary = full ? `Stopped after ${state.done} of ${state.total}. ${full.error}`
     : `Finished ${state.done} of ${state.total}. ${state.failures.length ? `${state.failures.length} failed.` : "No failures."} `
       + (damaged ? `${damaged} damaged, see Damaged files. ` : "")
-      + "Turn the Web Server off on the Y2 to refresh its library.");
+      + "Turn the Web Server off on the Y2 to refresh its library.";
+  say(summary, state.failures.length ? "warning" : "info");
 }
 
 async function startSync(ids) {
@@ -511,7 +537,7 @@ async function startSync(ids) {
 
 async function send() {
   const ids = [...selected];
-  if (!ids.length) { say("Tick something first"); return; }
+  if (!ids.length) { warnNothingTicked(); return; }
   let plan;
   await whileBusy("Checking the Y2…", async () => { plan = await api("/api/sync/preview", { ids }); });
   if (!plan.add.length) { say("All of this is already on the Y2"); return; }
@@ -532,9 +558,12 @@ async function send() {
     }) }));
 }
 
-async function removeFiles(paths) {
-  if (!paths.length) { say("Nothing to remove"); return; }
-  if (!window.confirm(`Remove ${paths.length} files from the Y2?`)) return;
+async function removeFiles(paths, page) {
+  if (!paths.length) { say(`Nothing on the ${page} page is on the Y2`, "warning"); return; }
+  const listed = paths.slice(0, 10).join("\n");
+  const remaining = paths.length - 10;
+  const more = remaining > 0 ? `\nand ${remaining} more` : "";
+  if (!window.confirm(`Remove ${paths.length} files from the Y2?\n\n${listed}${more}`)) return;
   await whileBusy("Removing…", () => api("/api/remove", { paths }));
   await watch();
 }
@@ -543,7 +572,7 @@ async function finishChange(result) {
   $("#dialog").close();
   await load(true);
   const failures = result.failures.map((f) => `${f.item}: ${f.error}`).join("; ");
-  say(`Saved ${result.changed} songs in Emby. ${failures}`);
+  say(`Saved ${result.changed} songs in Emby. ${failures}`, failures ? "warning" : "info");
 }
 
 function askForPlayer() {
@@ -632,12 +661,12 @@ async function showAlbum(albumId) {
 }
 
 function showView(name) {
+  currentView = name;
   for (const button of document.querySelectorAll(".source")) {
     const current = button.dataset.view === name;
     if (current) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
     $(`#view-${button.dataset.view}`).hidden = !current;
   }
-  $("#remove-files").hidden = name !== "card";
   $("#save-list").hidden = name !== "damaged" || !damagedList.length;
   renderCard();
   if (name === "library") render();
@@ -662,14 +691,19 @@ $("#errors").addEventListener("click", () => dialog("What failed",
 $("#reload").addEventListener("click", guard(() => whileBusy("Loading…", () => load(true))));
 $("#sync").addEventListener("click", guard(send));
 $("#remove").addEventListener("click", guard(async () => {
-  if (!selected.size) { say("Tick something first"); return; }
+  const target = removalTarget(currentView, [...selected], [...cardSelected]);
+  if (target.paths !== null) {
+    if (!target.paths.length) { warnNothingTicked(); return; }
+    await removeFiles(target.paths, target.page);
+    return;
+  }
+  if (!target.ids.length) { warnNothingTicked(); return; }
   let paths;
   await whileBusy("Checking the Y2…", async () => {
-    ({ paths } = await api("/api/remove/preview", { ids: [...selected] }));
+    ({ paths } = await api("/api/remove/preview", { ids: target.ids }));
   });
-  await removeFiles(paths);
+  await removeFiles(paths, target.page);
 }));
-$("#remove-files").addEventListener("click", guard(() => removeFiles([...cardSelected])));
 $("#match-all").addEventListener("click", guard(async () => {
   const links = cardFiles.filter((f) => f.guess).map((f) => ({ path: f.path, id: f.guess }));
   const lines = links.map((l) => `${l.path} = ${songName(l.id)}`);
