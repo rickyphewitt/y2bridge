@@ -1,5 +1,6 @@
 """Settings, the Emby client and the request checks of the web app."""
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -9,8 +10,8 @@ from unittest import mock
 from fastapi import HTTPException
 
 from app import config, emby
-from app.y2 import RECORD_PATHS, Y2Client, player_url
-from tests.helpers import FakeY2
+from app.y2 import RECORD_PATH, RECORD_PATHS, Y2Client, Y2Error, player_url
+from tests.helpers import FakeY2, asgi_request, make_song
 
 ENVIRONMENT = {"EMBY_URL": "http://emby.test/", "EMBY_API_KEY": "key", "DATA_DIR": tempfile.gettempdir()}
 
@@ -115,6 +116,79 @@ class HostCheckTest(unittest.TestCase):
             self.assertTrue(main.trusted_host("music.example.com:443"))
 
 
+class SecurityMiddlewareTest(unittest.TestCase):
+    def test_every_response_has_browser_security_headers(self):
+        expected = {
+            "x-frame-options": "DENY",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+        }
+        for path in ("/", "/api/job", "/missing"):
+            with self.subTest(path=path):
+                response = asgi_request(main.app, path)
+                self.assertEqual({name: response["headers"].get(name) for name in expected}, expected)
+
+    def test_html_has_the_exact_content_security_policy(self):
+        response = asgi_request(main.app, "/")
+        expected = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http:; "
+                    "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        self.assertEqual(response["headers"].get("content-security-policy"), expected)
+
+    def test_large_requests_are_refused(self):
+        response = asgi_request(main.app, "/api/sync", "POST", b"x" * (6 * 1024 * 1024),
+                                include_content_length=False)
+        self.assertEqual(response["status"], 413)
+        response = asgi_request(main.app, "/api/fix/cover", "POST", b"x" * (12 * 1024 * 1024))
+        self.assertEqual(response["status"], 413)
+
+
+class LibraryRouteTest(unittest.TestCase):
+    def test_reload_query_does_not_read_from_emby(self):
+        saved = dict(main._songs)
+        self.addCleanup(lambda: (main._songs.clear(), main._songs.update(saved)))
+        main._songs.clear()
+        main._songs["1"] = make_song()
+        with mock.patch.object(main.emby, "songs") as read_songs, \
+                mock.patch.object(main.emby, "server_id") as read_server:
+            response = asgi_request(main.app, "/api/library?reload=true")
+        self.assertEqual(response["status"], 200)
+        self.assertEqual(json.loads(response["body"])["songs"][0]["id"], "1")
+        read_songs.assert_not_called()
+        read_server.assert_not_called()
+
+
+class CoverSelectionTest(unittest.TestCase):
+    def test_only_a_cover_from_the_current_remote_list_is_used(self):
+        song = make_song(album_id="a1")
+        approved = "https://img.example/a.jpg"
+
+        def apply(_chosen, _values, set_cover):
+            set_cover("a1")
+            return {"changed": 1, "failures": []}
+
+        with mock.patch.object(main, "pick", return_value=[song]), \
+                mock.patch.object(main.emby, "remote_covers", return_value=[{"url": approved}]), \
+                mock.patch.object(main.emby, "use_remote_cover") as use_cover, \
+                mock.patch.object(main, "apply_fix", side_effect=apply):
+            main.fix(main.Fix(ids=[song.id], cover_url=approved))
+        use_cover.assert_called_once_with("a1", approved)
+
+    def test_an_unlisted_cover_is_refused_before_a_fix(self):
+        song = make_song(album_id="a1")
+        with mock.patch.object(main, "pick", return_value=[song]), \
+                mock.patch.object(main.emby, "remote_covers",
+                                  return_value=[{"url": "https://img.example/a.jpg"}]), \
+                mock.patch.object(main.emby, "use_remote_cover") as use_cover, \
+                mock.patch.object(main, "apply_fix") as apply:
+            with self.assertRaises(HTTPException) as raised:
+                main.fix(main.Fix(ids=[song.id], values={"genre": "Rock"},
+                                  cover_url="http://169.254.169.254/"))
+        self.assertEqual((raised.exception.status_code, raised.exception.detail),
+                         (400, "Pick a cover from the list"))
+        use_cover.assert_not_called()
+        apply.assert_not_called()
+
+
 class RemovalRouteTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -139,6 +213,21 @@ class RemovalRouteTest(unittest.TestCase):
                 self.assertTrue({music, record}.issubset(self.y2.files("SD Card")))
                 self.assertNotIn("POST /api/delete", self.fake.requests)
 
+    def test_invalid_folder_list_blocks_uploads_and_deletes(self):
+        self.fake.list_response = {"ok": 1}
+        song = make_song()
+        actions = (
+            lambda: main.remove(main.Paths(paths=["SD Card/Music/a.mp3"]), self.y2),
+            lambda: main.sync(main.Ids(ids=[song.id]), self.y2),
+        )
+        for action in actions:
+            with self.subTest(action=action), mock.patch.object(main.emby, "songs", return_value=[song]):
+                self.fake.requests.clear()
+                with self.assertRaisesRegex(Y2Error, "This address is not a Y2 running Classy"):
+                    action()
+                self.assertFalse(any(request in ("POST /api/upload", "POST /api/delete")
+                                     for request in self.fake.requests))
+
     def test_card_listing_hides_both_record_files(self):
         music = "SD Card/Music/a.mp3"
         self.y2.upload(music, b"music")
@@ -147,6 +236,24 @@ class RemovalRouteTest(unittest.TestCase):
         with mock.patch.object(main, "songs", return_value={}):
             listed = main.card(self.y2)["files"]
         self.assertEqual([item["path"] for item in listed], [music])
+
+    def test_card_listing_skips_invalid_record_entries_without_logging_them(self):
+        paths = ["SD Card/private-a.mp3", "SD Card/private-b.mp3"]
+        for path in paths:
+            self.y2.upload(path, b"music")
+        record = {"version": 1, "files": {
+            paths[0]: "secret-entry-value",
+            paths[1]: {"kind": "song"},
+        }}
+        self.y2.upload(RECORD_PATH, json.dumps(record).encode())
+        with mock.patch.object(main, "songs", return_value={}), self.assertLogs("y2bridge", "WARNING") as logs:
+            listed = main.card(self.y2)["files"]
+        self.assertEqual([(item["path"], item["state"]) for item in listed],
+                         [(paths[0], "other"), (paths[1], "other")])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("2", logs.output[0])
+        self.assertNotIn("private", logs.output[0])
+        self.assertNotIn("secret-entry-value", logs.output[0])
 
 
 class RequestCheckTest(unittest.TestCase):

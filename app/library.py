@@ -101,6 +101,11 @@ def target_paths(songs: list[Song]) -> dict[str, str]:
     return paths
 
 
+def _safe_replacement(path: str, entry: dict) -> bool:
+    return (entry.get("kind") == "song" and path.startswith(MUSIC_ROOT + "/")
+            and all(segment not in (".", "..") for segment in path.split("/")))
+
+
 def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, files: set[str]) -> list[Upload]:
     """Songs that are not on the device in their current form.
 
@@ -109,9 +114,9 @@ def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, fi
     """
     by_id: dict[str, list[str]] = {}
     for path, entry in record.items():
-        if entry.get("kind") == "song":
+        if isinstance(entry, dict) and entry.get("kind") == "song" and isinstance(entry.get("id"), str):
             by_id.setdefault(entry["id"], []).append(path)
-    ours = {p.casefold(): e.get("id") for p, e in record.items()}
+    ours = {p.casefold(): e.get("id") for p, e in record.items() if isinstance(e, dict)}
     foreign = {p.casefold() for p in files if p not in record}
     uploads = []
     for song in selected:
@@ -122,7 +127,9 @@ def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, fi
         key = target.casefold()
         if key in foreign or ours.get(key, song.id) != song.id:
             target = _with_id(target, song.id)
-        uploads.append(Upload(song, target, [p for p in sent if p.casefold() != target.casefold()]))
+        replaces = [p for p in sent if p.casefold() != target.casefold()
+                    and _safe_replacement(p, record[p])]
+        uploads.append(Upload(song, target, replaces))
     return uploads
 
 

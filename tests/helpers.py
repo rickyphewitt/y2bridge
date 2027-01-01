@@ -1,4 +1,5 @@
-"""Stand-ins shared by the tests: songs, small audio files and a local player."""
+"""Stand-ins shared by the tests: HTTP requests, songs, audio files and a local player."""
+import asyncio
 import http.server
 import json
 import shutil
@@ -35,6 +36,45 @@ def write_flac(path: Path) -> Path:
     return path
 
 
+def asgi_request(application, target: str, method: str = "GET", body: bytes = b"",
+                 headers: dict[str, str] | None = None, include_content_length: bool = True) -> dict:
+    """Makes one HTTP request directly to an ASGI application."""
+    async def exchange():
+        parts = urlsplit(target)
+        request_headers = {"host": "localhost", **(headers or {})}
+        if include_content_length:
+            request_headers.setdefault("content-length", str(len(body)))
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": method, "scheme": "http",
+            "path": parts.path, "raw_path": parts.path.encode(), "query_string": parts.query.encode(),
+            "headers": [(name.lower().encode(), value.encode()) for name, value in request_headers.items()],
+            "client": ("127.0.0.1", 12345), "server": ("localhost", 80), "root_path": "",
+        }
+        received = False
+        messages = []
+
+        async def receive():
+            nonlocal received
+            if received:
+                return {"type": "http.disconnect"}
+            received = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        await application(scope, receive, send)
+        return messages
+
+    messages = asyncio.run(exchange())
+    start = next(message for message in messages if message["type"] == "http.response.start")
+    response_headers = {name.decode().lower(): value.decode() for name, value in start["headers"]}
+    response_body = b"".join(message.get("body", b"") for message in messages
+                             if message["type"] == "http.response.body")
+    return {"status": start["status"], "headers": response_headers, "body": response_body}
+
+
 class FakeY2:
     """Serves the routes of Classy's web server from a temporary folder, including its recursive delete."""
 
@@ -42,6 +82,7 @@ class FakeY2:
         self.root = root
         self.requests: list[str] = []
         self.full = False
+        self.list_response = None
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -60,6 +101,8 @@ class FakeY2:
                 route = f"{self.command} {url.path}"
                 fake.requests.append(route)
                 if route == "GET /api/list":
+                    if fake.list_response is not None:
+                        return self.reply(200, json.dumps(fake.list_response).encode())
                     folder = fake.path(query["dir"])
                     entries = sorted(folder.iterdir()) if folder.is_dir() else []
                     listing = [{"name": e.name, "isDir": e.is_dir()} for e in entries]

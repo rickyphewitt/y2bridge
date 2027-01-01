@@ -2,6 +2,7 @@
 import http.client
 import ipaddress
 import json
+import logging
 import socket
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -16,6 +17,8 @@ OLD_RECORD_PATH = f"{RECORD_DIR}/classyipod-record.json"
 RECORD_PATHS = {RECORD_PATH, OLD_RECORD_PATH}
 UNREACHABLE = ("Cannot reach the Y2. On the player turn on Settings > Connectivity > Web Server, "
                "and check that the SD card is in.")
+NOT_CLASSY = "This address is not a Y2 running Classy"
+log = logging.getLogger("y2bridge")
 
 
 class Y2Error(Exception):
@@ -118,8 +121,19 @@ class Y2Client:
                    for p in self.files(RECORD_DIR))
 
     def check(self) -> None:
-        """Fails when the player or its SD card is not there."""
-        self.list(RECORD_DIR)
+        """Fails when the address does not answer like Classy's folder-list route."""
+        try:
+            entries = self.list(RECORD_DIR)
+        except Y2Error as error:
+            if str(error) == "The Y2 sent a folder list that cannot be read":
+                raise Y2Error(NOT_CLASSY) from error
+            raise
+        if not isinstance(entries, list) or any(
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("name"), str)
+                or not isinstance(entry.get("isDir"), bool)
+                for entry in entries):
+            raise Y2Error(NOT_CLASSY)
 
     def upload(self, path: str, source: Path | bytes) -> None:
         folder, name = path.rsplit("/", 1)
@@ -154,7 +168,17 @@ class Y2Client:
                     raise ValueError
             except (ValueError, KeyError, TypeError) as error:
                 raise Y2Error(f"{path} is damaged. Delete it to start over.") from error
-            return files
+            clean = {}
+            skipped = 0
+            for file_path, entry in files.items():
+                if not isinstance(entry, dict) or (entry.get("kind") == "song"
+                                                   and not isinstance(entry.get("id"), str)):
+                    skipped += 1
+                    continue
+                clean[file_path] = entry
+            if skipped:
+                log.warning("Skipped %d invalid entries in the Y2 record", skipped)
+            return clean
         return {}
 
     def write_record(self, files: dict) -> None:

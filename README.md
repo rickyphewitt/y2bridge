@@ -17,7 +17,7 @@ It never touches your music files. It works through Emby's API.
 ## You need
 
 - An Innioasis Y2 with an SD card, running Classy `20261124-beta.4` or later.
-- An Emby server, an API key (dashboard, **Advanced**, **API Keys**) and an administrator user. Tested with Emby 4.10.2.0.
+- An Emby server, an administrator user and a separate API key named `y2bridge` (dashboard, **Advanced**, **API Keys**). A separate key can be revoked without affecting other applications. Tested with Emby 4.10.2.0.
 - Docker, on a machine that can reach both.
 
 ## Run it
@@ -34,7 +34,7 @@ services:
       EMBY_URL: ${EMBY_URL}
       EMBY_API_KEY: ${EMBY_API_KEY}
     ports:
-      - "8330:8330"
+      - "192.168.1.10:8330:8330"
     volumes:
       - data:/data
     restart: unless-stopped
