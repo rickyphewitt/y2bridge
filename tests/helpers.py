@@ -86,6 +86,7 @@ class FakeY2:
         self.case_insensitive = False  # Names match ignoring case, as on a FAT card.
         self.mkdirs_fails = False  # An upload cannot make a folder that is not there yet.
         self.replace_fails = None  # The one path whose upload cannot be put in place.
+        self.replace_reply = "Could not replace file"  # What is said about that upload.
         self.create_route = False
         fake = self
 
@@ -127,7 +128,7 @@ class FakeY2:
                         return self.reply(400, b"Bad Request: Could not create the folder")
                     if fake.replace_fails == f"{query['dir']}/{query['name']}":
                         self.rfile.read(int(self.headers["Content-Length"]))
-                        return self.reply(400, b"Bad Request: Could not replace file")
+                        return self.reply(400, f"Bad Request: {fake.replace_reply}".encode())
                     if fake.full:
                         # Like the player: answer at once, leave the body unread and hang up.
                         self.close_connection = True

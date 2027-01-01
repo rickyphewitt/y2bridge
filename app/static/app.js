@@ -510,16 +510,18 @@ function showFailures(state) {
   $("#errors").hidden = !failures.length;
 }
 
-// What the LCD says when a job ends. A refused write comes with what to do about it, so it is shown in full.
+// What the LCD says when a job ends. It acts on each failure's `kind`; the error text is only for reading.
 function jobSummary(state) {
-  const full = state.failures.find((f) => f.error.includes("is full"));
-  const refused = state.failures.find((f) => f.write_refused);
+  const first = (...kinds) => state.failures.find((f) => kinds.includes(f.kind));
+  const full = first("card_full");
+  // A refused write comes with what to do about it, so it is shown in full and before anything else.
+  const refused = first("folder_not_created", "file_not_written");
   if (full) {
     return `Stopped after ${state.done} of ${state.total}. ${full.error}` + (refused ? ` ${refused.error}` : "");
   }
-  if (refused) return refused.error;
-  const damaged = state.failures.filter((f) => f.damaged).length;
-  return `Finished ${state.done} of ${state.total}. ${state.failures.length ? `${state.failures.length} failed.` : "No failures."} `
+  const damaged = state.failures.filter((f) => f.kind === "source_damaged").length;
+  return (refused ? `${refused.error}. ` : "")
+    + `Finished ${state.done} of ${state.total}. ${state.failures.length ? `${state.failures.length} failed.` : "No failures."} `
     + (damaged ? `${damaged} damaged, see Damaged files. ` : "")
     + "Turn the Web Server off on the Y2 to refresh its library.";
 }

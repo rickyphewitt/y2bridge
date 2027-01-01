@@ -36,6 +36,7 @@ class WriteRefused(Y2Error):
         super().__init__(message)
         self.path = path
         self.reply = reply
+        self.create_failure = ""  # Why the folders above `path` could not be made beforehand, if they were tried.
 
 
 class FolderNotCreated(WriteRefused):
