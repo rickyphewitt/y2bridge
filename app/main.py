@@ -283,8 +283,10 @@ def plan(ids: list[str], y2: Y2Client) -> list[library.Upload]:
     songs(reload=True)
     selected = pick(ids)
     y2.check()
-    targets = library.target_paths(list(songs().values()))
-    return library.plan_uploads(selected, targets, y2.read_record(), y2.files(RECORD_DIR))
+    record = y2.read_record()
+    files, folders = y2.walk(RECORD_DIR)
+    targets = library.on_card_spelling(library.target_paths(list(songs().values())), folders)
+    return library.plan_uploads(selected, targets, record, files)
 
 
 @app.post("/api/sync/preview")

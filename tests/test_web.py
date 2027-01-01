@@ -250,6 +250,14 @@ class RemovalRouteTest(unittest.TestCase):
                 self.assertFalse(any(request in ("POST /api/upload", "POST /api/delete")
                                      for request in self.fake.requests))
 
+    def test_a_send_is_planned_with_the_card_spelling_of_its_folders(self):
+        self.fake.case_insensitive = True
+        self.fake.path("SD Card/Music/artist").mkdir(parents=True)
+        song = make_song()
+        with mock.patch.object(main.emby, "songs", return_value=[song]):
+            planned = main.preview(main.Ids(ids=[song.id]), self.y2)["add"]
+        self.assertEqual([item["path"] for item in planned], ["SD Card/Music/artist/Album/01 Title.mp3"])
+
     def test_card_listing_hides_both_record_files(self):
         music = "SD Card/Music/a.mp3"
         self.y2.upload(music, b"music")

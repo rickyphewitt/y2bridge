@@ -101,8 +101,47 @@ def target_paths(songs: list[Song]) -> dict[str, str]:
     return paths
 
 
+def folders_above(path: str) -> list[str]:
+    """Every folder that holds `path`, from just below the storage down to its parent."""
+    parts = path.split("/")
+    return ["/".join(parts[:end]) for end in range(2, len(parts))]
+
+
+def on_card_spelling(targets: dict[str, str], folders: set[str]) -> dict[str, str]:
+    """Target paths that use the card's spelling for folders it already has, and one spelling for new ones.
+
+    The card ignores case, so writing `Artist` where it holds `artist` means the same folder, and the player
+    can fail to create a folder below the other spelling.
+    """
+    existing = {folder.casefold(): folder for folder in folders}
+    spelled_paths = {}
+    for song_id, path in targets.items():
+        storage, *segments, name = path.split("/")
+        spelled = storage
+        for segment in segments:
+            wanted = f"{spelled}/{segment}"
+            spelled = wanted if wanted in folders else existing.setdefault(wanted.casefold(), wanted)
+        spelled_paths[song_id] = f"{spelled}/{name}"
+    return spelled_paths
+
+
+def blocking_file(path: str, files: set[str]) -> tuple[str, str] | None:
+    """The first folder `path` needs that a file is in the way of, ignoring case, and that file's name."""
+    existing = {file.casefold(): file for file in files}
+    for folder in folders_above(path):
+        found = existing.get(folder.casefold())
+        if found:
+            return folder, found.rsplit("/", 1)[1]
+    return None
+
+
+def in_music(path: str) -> bool:
+    """Whether a path is below the music folder, whose name the card may spell in another case."""
+    return path.casefold().startswith(f"{MUSIC_ROOT}/".casefold())
+
+
 def _safe_replacement(path: str, entry: dict) -> bool:
-    return (entry.get("kind") == "song" and path.startswith(MUSIC_ROOT + "/")
+    return (entry.get("kind") == "song" and in_music(path)
             and all(segment not in (".", "..") for segment in path.split("/")))
 
 
