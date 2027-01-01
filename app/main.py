@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 
 from . import config, library, tags
 from .emby import EmbyClient, EmbyError
@@ -22,9 +23,14 @@ from .y2 import RECORD_DIR, RECORD_PATHS, Y2Client, Y2Error, player_url
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 STATIC = Path(__file__).parent / "static"
+MAX_BODY_BYTES = 5 * 1024 * 1024
 MAX_COVER_BYTES = 10 * 1024 * 1024
+MAX_COVER_REQUEST_BYTES = 11 * 1024 * 1024
 MIN_COVER_SIDE = 600
 LOCAL_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; style-src 'self'; "
+                           "img-src 'self' https: http:; object-src 'none'; base-uri 'none'; "
+                           "form-action 'self'; frame-ancestors 'none'")
 
 settings = config.load()
 emby = EmbyClient(settings.emby_url, settings.emby_api_key)
@@ -35,11 +41,12 @@ app = FastAPI(title="y2bridge", docs_url=None, redoc_url=None, openapi_url=None)
 
 _songs: dict[str, library.Song] = {}
 _songs_lock = threading.Lock()
+_server_id = ""
 
 
 def songs(reload: bool = False) -> dict[str, library.Song]:
     with _songs_lock:
-        if reload or not _songs:
+        if reload:
             found = emby.songs()
             _songs.clear()
             _songs.update({s.id: s for s in found})
@@ -99,6 +106,56 @@ async def same_origin(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def limit_request_body(request: Request, call_next):
+    limit = (MAX_COVER_REQUEST_BYTES
+             if request.method == "POST" and request.url.path == "/api/fix/cover" else MAX_BODY_BYTES)
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > limit:
+                return JSONResponse({"detail": "Request body too large"}, 413)
+        except ValueError:
+            pass
+    else:
+        chunks = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                return JSONResponse({"detail": "Request body too large"}, 413)
+            chunks.append(chunk)
+        request._body = b"".join(chunks)
+    return await call_next(request)
+
+
+class SecurityHeaders:
+    """Adds the browser security headers to every HTTP response of the application it wraps.
+
+    It has to surround the whole application: FastAPI builds the 500 for an unhandled error outside every
+    middleware registered on it, so a registered middleware never sees that response.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Frame-Options"] = "DENY"
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Referrer-Policy"] = "no-referrer"
+                if headers.get("content-type", "").partition(";")[0].strip().lower() == "text/html":
+                    headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 @app.exception_handler(EmbyError)
 @app.exception_handler(Y2Error)
 @app.exception_handler(tags.TagError)
@@ -139,8 +196,8 @@ class Match(BaseModel):
 
 
 @app.get("/api/library")
-def get_library(reload: bool = False, x_y2_url: str = Header("")):
-    known = songs(reload)
+def get_library(x_y2_url: str = Header("")):
+    known = songs()
     device_error = None
     record, files = {}, set()
     try:
@@ -163,12 +220,21 @@ def get_library(reload: bool = False, x_y2_url: str = Header("")):
         "status": None if device_error else ("on" if s.id in on_device else "off"),
         "outdated": s.id in on_device and all(record[p].get("source") != s.source_sig for p in on_device[s.id]),
     } for s in known.values()]
+    return {"songs": listed, "device_error": device_error,
+            "emby": {"url": settings.emby_url, "server_id": _server_id}}
+
+
+@app.post("/api/library/refresh")
+def refresh_library():
+    global _server_id
+    known = songs(reload=True)
     try:
         server_id = emby.server_id()
     except EmbyError:
         server_id = ""
-    return {"songs": listed, "device_error": device_error,
-            "emby": {"url": settings.emby_url, "server_id": server_id}}
+    with _songs_lock:
+        _server_id = server_id
+    return {"songs": len(known)}
 
 
 @app.get("/api/card")
@@ -361,8 +427,11 @@ def fix(body: Fix):
     values = checked_values(body.values, len(chosen))
     set_cover = None
     if body.cover_url:
-        if not body.cover_url.startswith(("https://", "http://")):
-            raise HTTPException(400, "The cover must be a web address")
+        album_ids = {song.album_id for song in chosen}
+        allowed_urls = {cover.get("url") for album_id in album_ids for cover in emby.remote_covers(album_id)
+                        if isinstance(cover, dict)}
+        if body.cover_url not in allowed_urls:
+            raise HTTPException(400, "Pick a cover from the list")
         set_cover = lambda item_id: emby.use_remote_cover(item_id, body.cover_url)
     if not values and not set_cover:
         raise HTTPException(400, "Nothing to change")
@@ -392,3 +461,5 @@ def index():
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+# Wrapped last, after every route is registered on the FastAPI object. The server runs the wrapper.
+app = SecurityHeaders(app)

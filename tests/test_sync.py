@@ -6,9 +6,9 @@ from pathlib import Path
 from app import tags
 from app.damaged import DamagedFiles
 from app.fixes import FixedCovers
-from app.library import Upload
+from app.library import Upload, plan_uploads
 from app.sync import Busy, Job, run_removal, run_sync
-from app.y2 import Y2Client, Y2Error, Y2Full
+from app.y2 import RECORD_DIR, Y2Client, Y2Error, Y2Full
 from tests.helpers import JPEG, MP3_FRAME, FakeY2, make_song, write_mp3
 
 FOLDER = "SD Card/Music/Artist/Album"
@@ -180,6 +180,17 @@ class SyncTest(PlayerTest):
         self.send(self.upload("01 Old.mp3"))
         self.send(self.upload(replaces=[f"{FOLDER}/01 Old.mp3"]))
         self.assertEqual(self.y2.files(), {f"{FOLDER}/01 Title.mp3", f"{FOLDER}/cover.jpg"})
+
+    def test_resending_keeps_a_recorded_copy_outside_the_music_tree(self):
+        old = "SD Card/Notes/keep.mp3"
+        self.y2.upload(old, b"keep")
+        upload = self.upload()
+        record = {old: {"kind": "song", "id": upload.song.id, "source": "old"}}
+        self.y2.write_record(record)
+        planned = plan_uploads([upload.song], {upload.song.id: upload.path}, record, self.y2.files(RECORD_DIR))
+        state = self.send(*planned)
+        self.assertEqual(state["failures"], [])
+        self.assertIn(old, self.y2.files(RECORD_DIR))
 
     def test_removal_takes_the_cover_and_empty_folders(self):
         self.send(self.upload())

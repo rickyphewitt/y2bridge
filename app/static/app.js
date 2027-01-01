@@ -361,9 +361,9 @@ function showCount() {
   else $("#count").textContent = `${selected.size} ticked. ${summary()}`;
 }
 
-async function load(reload = false) {
+async function load() {
   say("Loading…");
-  const data = await api(`/api/library${reload ? "?reload=true" : ""}`);
+  const data = await api("/api/library");
   songs = data.songs;
   embyServer = data.emby;
   const known = new Set(songs.map((s) => s.id));
@@ -383,6 +383,11 @@ async function load(reload = false) {
   await loadDamaged();
   if (!$("#view-card").hidden) await loadCard();
   else renderCard();
+}
+
+async function reloadLibrary() {
+  await api("/api/library/refresh", {});
+  await load();
 }
 
 const songName = (id) => {
@@ -570,7 +575,7 @@ async function removeFiles(paths, page) {
 
 async function finishChange(result) {
   $("#dialog").close();
-  await load(true);
+  await load();
   const failures = result.failures.map((f) => `${f.item}: ${f.error}`).join("; ");
   say(`Saved ${result.changed} songs in Emby. ${failures}`, failures ? "warning" : "info");
 }
@@ -688,7 +693,7 @@ $("#collapse").addEventListener("click", () => {
 $("#retry").addEventListener("click", guard(() => startSync(retryIds)));
 $("#errors").addEventListener("click", () => dialog("What failed",
   el("ul", {}, ...failures.map((f) => el("li", { textContent: `${f.item}: ${f.error}` })))));
-$("#reload").addEventListener("click", guard(() => whileBusy("Loading…", () => load(true))));
+$("#reload").addEventListener("click", guard(() => whileBusy("Loading…", reloadLibrary)));
 $("#sync").addEventListener("click", guard(send));
 $("#remove").addEventListener("click", guard(async () => {
   const target = removalTarget(currentView, [...selected], [...cardSelected]);
@@ -712,7 +717,7 @@ $("#match-all").addEventListener("click", guard(async () => {
 }));
 $("#player").addEventListener("click", guard(askForPlayer));
 guard(async () => {
-  await whileBusy("Loading…", () => load());
+  await whileBusy("Loading…", reloadLibrary);
   // A sync may still be running, or have failures, from before the page was reloaded.
   const state = await api("/api/job");
   if (!state.running) showFailures(state);

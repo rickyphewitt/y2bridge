@@ -73,6 +73,12 @@ class PlanTest(unittest.TestCase):
         upload = self.plan({old: self.entry(source="old")}, {old})[0]
         self.assertEqual(upload.replaces, [old])
 
+    def test_does_not_replace_recorded_paths_outside_the_music_tree(self):
+        for old in ("SD Card/Notes/keep.mp3", "SD Card/Music/../keep.mp3", "SD Card/Music/./keep.mp3"):
+            with self.subTest(old=old):
+                upload = self.plan({old: self.entry(source="old")}, {old})[0]
+                self.assertEqual(upload.replaces, [])
+
     def test_never_overwrites_a_file_it_did_not_send(self):
         upload = self.plan({}, {self.target})[0]
         self.assertTrue(upload.path.endswith("01 Title (1).mp3"))
