@@ -218,6 +218,14 @@ class SyncTest(PlayerTest):
         run_removal(state, ["SD Card/y2bridge-record.json"], self.y2)
         self.assertEqual(len(state["failures"]), 1)
 
+    def test_a_cover_listed_under_another_spelling_keeps_one_record_entry(self):
+        self.fake.case_insensitive = True
+        cover = f"{FOLDER}/Cover.jpg"
+        self.y2.upload(cover, b"old")
+        self.y2.write_record({f"{FOLDER}/cover.jpg": {"kind": "cover", "id": "a1"}})
+        self.assertEqual(self.send(self.upload())["failures"], [])
+        self.assertEqual(sorted(self.y2.read_record()), [f"{FOLDER}/01 Title.mp3", cover])
+
 
 LOWBORN = "SD Card/Music/Anberlin/Lowborn"
 

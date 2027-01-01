@@ -68,6 +68,11 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(len(self.plan({self.target: self.entry()}, set())), 1)
         self.assertEqual(len(self.plan({self.target: self.entry(source="old")}, {self.target})), 1)
 
+    def test_a_changed_song_is_written_over_its_file_in_the_cards_spelling(self):
+        listed = "SD Card/Music/Artist/Album/01 title.mp3"
+        upload = self.plan({listed: self.entry(source="old")}, {listed})[0]
+        self.assertEqual((upload.path, upload.replaces), (listed, []))
+
     def test_replaces_the_copy_at_an_old_path(self):
         old = "SD Card/Music/Artist/Album/01 Old.mp3"
         upload = self.plan({old: self.entry(source="old")}, {old})[0]
@@ -88,6 +93,23 @@ class DeviceViewTest(unittest.TestCase):
     def test_sent_songs_ignores_vanished_files(self):
         record = {"a": {"kind": "song", "id": "1"}, "b": {"kind": "song", "id": "2"}}
         self.assertEqual(library.sent_songs(record, {"a"}), {"1": ["a"]})
+
+    def test_a_recorded_path_counts_when_the_card_spells_it_differently(self):
+        record = {"SD Card/Music/Artist/a.mp3": {"kind": "song", "id": "1", "matched": True}}
+        files = {"SD Card/Music/artist/a.mp3"}
+        self.assertEqual(library.sent_songs(record, files), {"1": ["SD Card/Music/artist/a.mp3"]})
+        self.assertEqual(library.on_card_paths(record, files),
+                         {"SD Card/Music/artist/a.mp3": {"kind": "song", "id": "1", "matched": True}})
+        self.assertEqual(list(record), ["SD Card/Music/Artist/a.mp3"])
+        self.assertEqual(library.card_files(record, files, [make_song()])[0]["state"], "synced")
+
+    def test_an_exactly_recorded_file_is_not_given_to_another_spelling(self):
+        record = {"SD Card/A.mp3": {"id": "1"}, "SD Card/a.mp3": {"id": "2"}}
+        self.assertEqual(library.on_card_paths(record, {"SD Card/a.mp3"}), record)
+
+    def test_names_the_card_keeps_apart_are_not_matched(self):
+        record = {"SD Card/Straße.mp3": {"kind": "song", "id": "1"}}
+        self.assertEqual(library.sent_songs(record, {"SD Card/Strasse.mp3"}), {})
 
     def test_card_files_are_labelled_by_how_they_relate_to_the_sync(self):
         record = {"SD Card/a.mp3": {"kind": "song", "id": "1"}, "SD Card/gone.mp3": {"kind": "song", "id": "9"},

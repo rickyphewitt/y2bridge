@@ -10,8 +10,12 @@ from unittest import mock
 from fastapi import HTTPException
 
 from app import config, emby
+from app.damaged import DamagedFiles
+from app.fixes import FixedCovers
+from app.sync import run_sync
 from app.y2 import RECORD_PATH, RECORD_PATHS, Y2Client, Y2Error, player_url
-from tests.helpers import FakeY2, asgi_request, make_song
+from tests.helpers import MP3_FRAME, FakeY2, asgi_request, make_song
+from tests.test_sync import FakeEmby
 
 ENVIRONMENT = {"EMBY_URL": "http://emby.test/", "EMBY_API_KEY": "key", "DATA_DIR": tempfile.gettempdir()}
 
@@ -284,6 +288,47 @@ class RemovalRouteTest(unittest.TestCase):
         self.assertIn("2", logs.output[0])
         self.assertNotIn("private", logs.output[0])
         self.assertNotIn("secret-entry-value", logs.output[0])
+
+
+class CardSpellingRouteTest(unittest.TestCase):
+    recorded = "SD Card/Music/Anberlin/Lowborn/01 T.mp3"
+    listed = "SD Card/Music/anberlin/Lowborn/01 T.mp3"
+
+    def test_a_song_the_card_spells_differently_is_on_the_player_and_the_record_follows(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        (root / "sd").mkdir()
+        fake = FakeY2(root / "sd")
+        self.addCleanup(fake.close)
+        fake.case_insensitive = True
+        y2 = Y2Client(fake.url)
+        details = dict(album_artist="Anberlin", album="Lowborn", size=len(MP3_FRAME * 400))
+        song = make_song(id="1", title="T", **details)
+        new = make_song(id="2", title="U", track=2, **details)
+        entry = {"kind": "song", "id": "1", "source": song.source_sig, "matched": True}
+        y2.upload(self.listed, b"music")
+        y2.write_record({self.recorded: entry})
+        saved = dict(main._songs)
+        self.addCleanup(lambda: (main._songs.clear(), main._songs.update(saved)))
+        main._songs.clear()
+        main._songs["1"] = song
+
+        with mock.patch.object(main, "player", return_value=y2):
+            shown = main.get_library("192.168.1.50")["songs"][0]
+        self.assertEqual((shown["status"], shown["outdated"]), ("on", False))
+        with mock.patch.object(main.emby, "songs", return_value=[song, new]):
+            uploads = main.plan(["1", "2"], y2)
+        self.assertEqual([u.song.id for u in uploads], ["2"])
+
+        state = {"done": 0, "failures": [], "current": ""}
+        run_sync(state, uploads, FakeEmby(), y2, FixedCovers(root / "data"), DamagedFiles(root / "data"))
+        self.assertEqual(state["failures"], [])
+        record = y2.read_record()
+        self.assertEqual(record[self.listed], entry)
+        self.assertNotIn(self.recorded, record)
+        self.assertEqual(fake.files(), ["Music/anberlin/Lowborn/01 T.mp3", "Music/anberlin/Lowborn/02 U.mp3",
+                                        "y2bridge-record.json"])
 
 
 class RequestCheckTest(unittest.TestCase):

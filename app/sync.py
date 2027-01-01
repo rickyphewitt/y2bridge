@@ -11,7 +11,8 @@ from . import mp3, tags
 from .damaged import DamagedFiles
 from .emby import EmbyClient
 from .fixes import FixedCovers
-from .library import MAX_FILE_BYTES, Song, Upload, blocking_file, folders_above, needs_transcode
+from .library import (MAX_FILE_BYTES, Song, Upload, blocking_file, folders_above, needs_transcode, on_card_paths,
+                      recorded_spelling)
 from .y2 import (RECORD_DIR, RECORD_PATHS, FileNotWritten, FolderNotCreated, ParentsNotCreated, PathBlocked,
                  WriteRefused, Y2Client, Y2Error, Y2Full)
 
@@ -157,6 +158,7 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
     state["unsent"] = [upload.song.id for upload in uploads]
     record = y2.read_record()
     files, folders = y2.walk(RECORD_DIR)
+    record = on_card_paths(record, files)
     covered: set[str] = set()
     uncreated: set[str] = set()  # Folders the player could not create during this job.
     with tempfile.TemporaryDirectory() as workdir:
@@ -215,7 +217,7 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
 
 def _send_folder_cover(folder: str, song: Song, record: dict, files: set[str],
                        emby: EmbyClient, y2: Y2Client) -> None:
-    path = f"{folder}/cover.jpg"
+    path = recorded_spelling(f"{folder}/cover.jpg", record, files)
     if path in files and path not in record:
         return  # Someone else's picture.
     cover = _cover(song, emby)
@@ -244,8 +246,8 @@ def _delete(path: str, record: dict, files: set[str], y2: Y2Client) -> None:
 
 
 def run_removal(state: dict, paths: list[str], y2: Y2Client) -> None:
-    record = y2.read_record()
     files = y2.files(RECORD_DIR)
+    record = on_card_paths(y2.read_record(), files)
     for path in paths:
         state["current"] = path
         try:
