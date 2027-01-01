@@ -134,6 +134,28 @@ class SecurityMiddlewareTest(unittest.TestCase):
                     "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
         self.assertEqual(response["headers"].get("content-security-policy"), expected)
 
+    def test_unhandled_error_has_browser_security_headers(self):
+        def fail():
+            raise RuntimeError("boom")
+
+        api = main.app.app
+        api.add_api_route("/unhandled-error", fail)
+        self.addCleanup(api.router.routes.remove, api.router.routes[-1])
+
+        async def server(scope, receive, send):
+            # The error still reaches the server, which logs it, after the 500 has been sent.
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                await main.app(scope, receive, send)
+
+        response = asgi_request(server, "/unhandled-error")
+        self.assertEqual(response["status"], 500)
+        expected = {
+            "x-frame-options": "DENY",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+        }
+        self.assertEqual({name: response["headers"].get(name) for name in expected}, expected)
+
     def test_large_requests_are_refused(self):
         response = asgi_request(main.app, "/api/sync", "POST", b"x" * (6 * 1024 * 1024),
                                 include_content_length=False)

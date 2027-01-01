@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 
 from . import config, library, tags
 from .emby import EmbyClient, EmbyError
@@ -128,15 +129,31 @@ async def limit_request_body(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
-async def security_headers(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/html":
-        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
-    return response
+class SecurityHeaders:
+    """Adds the browser security headers to every HTTP response of the application it wraps.
+
+    It has to surround the whole application: FastAPI builds the 500 for an unhandled error outside every
+    middleware registered on it, so a registered middleware never sees that response.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Frame-Options"] = "DENY"
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Referrer-Policy"] = "no-referrer"
+                if headers.get("content-type", "").partition(";")[0].strip().lower() == "text/html":
+                    headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 @app.exception_handler(EmbyError)
@@ -444,3 +461,5 @@ def index():
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+# Wrapped last, after every route is registered on the FastAPI object. The server runs the wrapper.
+app = SecurityHeaders(app)
