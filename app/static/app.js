@@ -565,6 +565,7 @@ async function send() {
       el("span", { className: "format", textContent: f.transcode
         ? `${f.from.toUpperCase()} → ${f.to.toUpperCase()}` : f.to.toUpperCase() }),
       f.path,
+      f.takes_over && el("span", { textContent: ` Replaces the old copy at ${f.takes_over}` }),
       f.damaged && badge("damaged file", "missing"),
       f.missing.length > 0 && badge(`missing ${f.missing.join(", ")}`, "missing")))),
     plan.remove.length > 0 && el("p", { textContent: `Old copies to remove: ${plan.remove.join(", ")}` }),

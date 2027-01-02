@@ -4,6 +4,8 @@ import ipaddress
 import json
 import logging
 import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -150,19 +152,40 @@ class Y2Client:
                     found.add(path)
         return found, folders
 
-    def size(self, path: str) -> int:
-        """A file's length. The player has no call for this, so ask for the file and read only the headers."""
+    @contextmanager
+    def _file(self, path: str) -> Iterator[tuple[int, http.client.HTTPResponse]]:
+        """A file's length and its content, unread. Leaving closes the connection, whatever was not read."""
         connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        response = None
         try:
             connection.request("GET", f"/api/file?path={quote(path, safe='')}", headers={"Connection": "close"})
             response = connection.getresponse()
             if response.status != 200:
-                raise Y2Error(f"Cannot read the size of {path} ({response.status})")
-            return int(response.getheader("Content-Length", "0"))
+                raise Y2Error(f"Cannot read {path} on the Y2 ({response.status})")
+            yield int(response.getheader("Content-Length", "0")), response
         except (OSError, http.client.HTTPException, ValueError) as error:
             raise Y2Error(UNREACHABLE) from error
         finally:
+            # The response owns the socket once the player has said it will close the connection.
+            if response:
+                response.close()
             connection.close()
+
+    def size(self, path: str) -> int:
+        """A file's length. The player has no call for this, so ask for the file and read only the headers."""
+        with self._file(path) as (length, _):
+            return length
+
+    def read_start(self, path: str, size: int, count: int) -> bytes | None:
+        """The first `count` bytes of a file that is `size` bytes long, or None if its length differs."""
+        with self._file(path) as (length, response):
+            if length != size:
+                return None
+            wanted = min(count, length)
+            data = response.read(wanted) if wanted else b""
+            if len(data) != wanted:
+                raise Y2Error(UNREACHABLE)
+            return data
 
     def used_bytes(self, record: dict) -> int:
         """The total size of every file on the SD card. Sizes of files this app sent come from the record."""

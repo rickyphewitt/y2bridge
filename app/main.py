@@ -17,7 +17,7 @@ from . import config, library, tags
 from .emby import EmbyClient, EmbyError
 from .damaged import DamagedFiles
 from .fixes import FixedCovers
-from .sync import Busy, Job, run_removal, run_sync
+from .sync import Busy, Job, card_check, run_removal, run_sync
 from .y2 import RECORD_DIR, RECORD_PATHS, Y2Client, Y2Error, player_url
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -203,12 +203,12 @@ def get_library(x_y2_url: str = Header("")):
     try:
         y2 = player(x_y2_url)
         y2.check()
-        record, files = y2.read_record(), y2.files(RECORD_DIR)
+        files = y2.files(RECORD_DIR)
+        record = library.on_card_paths(y2.read_record(), files, card_check(y2))
     except HTTPException as error:
         device_error = error.detail
     except Y2Error as error:
         device_error = str(error)
-    record = library.on_card_paths(record, files)
     on_device = library.sent_songs(record, files)
     damaged = damaged_files.current(known)
     listed = [{
@@ -242,7 +242,8 @@ def refresh_library():
 def card(y2: Y2Client = Depends(player)):
     y2.check()
     files = y2.files(RECORD_DIR) - RECORD_PATHS
-    return {"files": library.card_files(y2.read_record(), files, list(songs().values()))}
+    record = library.on_card_paths(y2.read_record(), files, card_check(y2))
+    return {"files": library.card_files(record, files, list(songs().values()))}
 
 
 @app.post("/api/match")
@@ -255,7 +256,7 @@ def match(body: Links, y2: Y2Client = Depends(player)):
     chosen = {s.id: s for s in pick([link.id for link in body.links])}
     y2.check()
     files = y2.files(RECORD_DIR)
-    record = library.on_card_paths(y2.read_record(), files)
+    record = library.on_card_paths(y2.read_record(), files, card_check(y2))
     for link in body.links:
         if link.path not in files or not library.is_audio(link.path):
             raise HTTPException(400, f"Not a music file on the player: {link.path}")
@@ -286,8 +287,9 @@ def plan(ids: list[str], y2: Y2Client) -> list[library.Upload]:
     y2.check()
     record = y2.read_record()
     files, folders = y2.walk(RECORD_DIR)
-    targets = library.on_card_spelling(library.target_paths(list(songs().values())), folders)
-    return library.plan_uploads(selected, targets, record, files)
+    known = songs()
+    targets = library.on_card_spelling(library.target_paths(list(known.values())), folders)
+    return library.plan_uploads(selected, targets, record, files, card_check(y2), known)
 
 
 @app.post("/api/sync/preview")
@@ -297,7 +299,7 @@ def preview(body: Ids, y2: Y2Client = Depends(player)):
     return {
         "add": [{"damaged": u.song.id in damaged, "path": u.path, "transcode": library.needs_transcode(u.song),
                  "from": u.song.extension, "to": u.path.rsplit(".", 1)[-1],
-                 "missing": u.song.missing} for u in uploads],
+                 "missing": u.song.missing, "takes_over": u.takes_over} for u in uploads],
         "remove": [p for u in uploads for p in u.replaces],
         "bytes": sum(library.estimated_size(u.song) for u in uploads),
     }
@@ -314,8 +316,12 @@ def sync(body: Ids, y2: Y2Client = Depends(player)):
 def remove_preview(body: Ids, y2: Y2Client = Depends(player)):
     pick(body.ids)
     y2.check()
-    on_device = library.sent_songs(y2.read_record(), y2.files(RECORD_DIR))
-    return {"paths": sorted(p for i in body.ids for p in on_device.get(i, []))}
+    files = y2.files(RECORD_DIR)
+    proves = card_check(y2)
+    record = library.on_card_paths(y2.read_record(), files, proves)
+    on_device = library.sent_songs(record, files)
+    # Only files that still hold what was sent are offered for removal.
+    return {"paths": sorted(p for i in body.ids for p in on_device.get(i, []) if proves(p, p, record[p]))}
 
 
 @app.post("/api/remove")

@@ -1,4 +1,5 @@
 """Sends and removes files on the player, one at a time, keeping the record on the SD card current."""
+import io
 import logging
 import tempfile
 import threading
@@ -11,8 +12,8 @@ from . import mp3, tags
 from .damaged import DamagedFiles
 from .emby import EmbyClient
 from .fixes import FixedCovers
-from .library import (MAX_FILE_BYTES, Song, Upload, blocking_file, folders_above, needs_transcode, on_card_paths,
-                      recorded_spelling)
+from .library import (MAX_FILE_BYTES, Proves, Song, Upload, blocking_file, fingerprint, folders_above, listed_as,
+                      matches_card, needs_transcode, on_card_paths)
 from .y2 import (RECORD_DIR, RECORD_PATHS, FileNotWritten, FolderNotCreated, ParentsNotCreated, PathBlocked,
                  WriteRefused, Y2Client, Y2Error, Y2Full)
 
@@ -55,6 +56,23 @@ class SourceDamaged(Exception):
     def __init__(self, plays: float, expected: float):
         super().__init__(f"The source file is damaged: only {plays:.0f}s of {expected:.0f}s play. Rip it again.")
         self.plays = plays
+
+
+class NotOurs(Exception):
+    """The file about to be written over is not the one the app sent."""
+
+    def __init__(self, path: str):
+        super().__init__(f"{path} is not a file y2bridge sent, so it was left alone")
+
+
+def card_check(y2: Y2Client) -> Proves:
+    """Checks record entries against the files on this player."""
+    def proves(recorded: str, listed: str, entry: dict) -> bool:
+        matches = matches_card(entry, recorded, listed, y2.read_start)
+        log.debug("Checked %s: %s", listed, "matches the record" if matches else "does not match the record")
+        return matches
+
+    return proves
 
 
 # What the page acts on. Any other error is of kind "failed"; a song left out of the job is "skipped".
@@ -168,16 +186,18 @@ def _names_like(folder: str, y2: Y2Client) -> list[str]:
 
 
 def _send(upload: Upload, emby: EmbyClient, y2: Y2Client, covers: FixedCovers, workdir: Path,
-          folders: set[str]) -> int:
-    """Puts one song on the player and returns the number of bytes sent."""
+          folders: set[str]) -> dict:
+    """Puts one song on the player and returns the size and fingerprint of what was sent."""
     file = workdir / "song"
     try:
         _prepare(upload.song, file, emby, covers)
         size = file.stat().st_size
         if size > MAX_FILE_BYTES:
             raise ValueError("The file is larger than the player accepts")
+        with file.open("rb") as stream:
+            sent = {"size": size, **fingerprint(stream)}
         _upload(upload.path, file, y2, folders)
-        return size
+        return sent
     finally:
         file.unlink(missing_ok=True)
 
@@ -188,7 +208,8 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
     state["unsent"] = [upload.song.id for upload in uploads]
     record = y2.read_record()
     files, folders = y2.walk(RECORD_DIR)
-    record = on_card_paths(record, files)
+    proves = card_check(y2)
+    record = on_card_paths(record, files, proves)
     covered: set[str] = set()
     uncreated: set[str] = set()  # Folders the player could not create during this job.
     with tempfile.TemporaryDirectory() as workdir:
@@ -205,20 +226,30 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
                 blocked = blocking_file(upload.path, files)
                 if blocked:
                     raise PathBlocked(*blocked)
-                size = _send(upload, emby, y2, fixed, Path(workdir), folders)
-                record[upload.path] = {
-                    "kind": "song", "id": song.id, "size": size,
+                for path in upload.stale:
+                    record.pop(path, None)
+                there = listed_as(upload.path, files)
+                if there and not (there in record and proves(there, there, record[there])):
+                    record.pop(there, None)
+                    raise NotOurs(there)
+                sent = _send(upload, emby, y2, fixed, Path(workdir), folders)
+                _keep(record, upload.path, {
+                    "kind": "song", "id": song.id, **sent,
                     "format": upload.path.rsplit(".", 1)[-1], "sent": int(time.time()),
                     "source": song.source_sig,
-                }
+                })
                 files.add(upload.path)
                 y2.write_record(record)
                 state["unsent"].remove(song.id)
                 damaged.remove(song.id)
                 for old in upload.replaces:
-                    _delete(old, record, files, y2)
+                    if old in files and not (old in record and proves(old, old, record[old])):
+                        if record.pop(old, None):
+                            y2.write_record(record)
+                        continue
+                    _delete(old, record, files, y2, proves)
                 if folder not in covered:
-                    _send_folder_cover(folder, song, record, files, emby, y2)
+                    _send_folder_cover(folder, song, record, files, emby, y2, proves)
                     covered.add(folder)
             except Y2Full as error:
                 log.warning("Stopped at %s: %s", song.path, error)
@@ -246,20 +277,34 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
             state["done"] += 1
 
 
+def _keep(record: dict, path: str, entry: dict) -> None:
+    """Records the file at `path`, dropping entries that name the same file in another spelling."""
+    for old in [old for old in record if old.lower() == path.lower()]:
+        del record[old]
+    record[path] = entry
+
+
 def _send_folder_cover(folder: str, song: Song, record: dict, files: set[str],
-                       emby: EmbyClient, y2: Y2Client) -> None:
-    path = recorded_spelling(f"{folder}/cover.jpg", record, files)
-    if path in files and path not in record:
-        return  # Someone else's picture.
+                       emby: EmbyClient, y2: Y2Client, proves: Proves) -> None:
+    there = listed_as(f"{folder}/cover.jpg", files)
+    if there:
+        if record.get(there, {}).get("kind") != "cover":
+            return  # Someone else's picture.
+        if not proves(there, there, record[there]):
+            del record[there]
+            y2.write_record(record)
+            return
+    path = there or f"{folder}/cover.jpg"
     cover = _cover(song, emby)
     if cover:
+        sent = {"size": len(cover), **fingerprint(io.BytesIO(cover))}
         y2.upload(path, cover)
-        record[path] = {"kind": "cover", "id": song.album_id, "size": len(cover), "sent": int(time.time())}
+        _keep(record, path, {"kind": "cover", "id": song.album_id, **sent, "sent": int(time.time())})
         files.add(path)
         y2.write_record(record)
 
 
-def _delete(path: str, record: dict, files: set[str], y2: Y2Client) -> None:
+def _delete(path: str, record: dict, files: set[str], y2: Y2Client, proves: Proves) -> None:
     if not path.startswith(RECORD_DIR + "/") or path in RECORD_PATHS:
         raise ValueError("Only files on the SD card can be removed, and not the app's record")
     if path in files:
@@ -269,20 +314,24 @@ def _delete(path: str, record: dict, files: set[str], y2: Y2Client) -> None:
     y2.write_record(record)
     # Take along the cover this app sent, once no other file is left beside it.
     folder = path.rsplit("/", 1)[0]
-    cover = f"{folder}/cover.jpg"
+    cover = listed_as(f"{folder}/cover.jpg", files)
     if record.get(cover, {}).get("kind") == "cover" and [f for f in files if f.startswith(folder + "/")] == [cover]:
-        _delete(cover, record, files, y2)
-    else:
-        y2.prune(path)
+        if proves(cover, cover, record[cover]):
+            _delete(cover, record, files, y2, proves)
+            return
+        del record[cover]
+        y2.write_record(record)
+    y2.prune(path)
 
 
 def run_removal(state: dict, paths: list[str], y2: Y2Client) -> None:
     files = y2.files(RECORD_DIR)
-    record = on_card_paths(y2.read_record(), files)
+    proves = card_check(y2)
+    record = on_card_paths(y2.read_record(), files, proves)
     for path in paths:
         state["current"] = path
         try:
-            _delete(path, record, files, y2)
+            _delete(path, record, files, y2, proves)
         except Exception as error:
             log.warning("Could not remove %s: %s", path, error)
             state["failures"].append(_failure(path, error))

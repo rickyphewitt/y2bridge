@@ -1,4 +1,5 @@
 """The player client and the sync, against a local stand-in for the player."""
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,8 +9,8 @@ from unittest.mock import call
 from app import tags
 from app.damaged import DamagedFiles
 from app.fixes import FixedCovers
-from app.library import Upload, on_card_spelling, plan_uploads, target_paths
-from app.sync import Busy, Job, run_removal, run_sync
+from app.library import Upload, fingerprint, on_card_spelling, plan_uploads, target_paths
+from app.sync import Busy, Job, card_check, run_removal, run_sync
 from app.y2 import RECORD_DIR, RECORD_PATH, Y2Client, Y2Error, Y2Full
 from tests.helpers import JPEG, MP3_FRAME, FakeY2, make_song, write_mp3
 
@@ -191,7 +192,8 @@ class SyncTest(PlayerTest):
         upload = self.upload()
         record = {old: {"kind": "song", "id": upload.song.id, "source": "old"}}
         self.y2.write_record(record)
-        planned = plan_uploads([upload.song], {upload.song.id: upload.path}, record, self.y2.files(RECORD_DIR))
+        planned = plan_uploads([upload.song], {upload.song.id: upload.path}, record, self.y2.files(RECORD_DIR),
+                               card_check(self.y2), {upload.song.id})
         state = self.send(*planned)
         self.assertEqual(state["failures"], [])
         self.assertIn(old, self.y2.files(RECORD_DIR))
@@ -250,7 +252,8 @@ class SyncTest(PlayerTest):
         self.fake.case_insensitive = True
         cover = f"{FOLDER}/Cover.jpg"
         self.y2.upload(cover, b"old")
-        self.y2.write_record({f"{FOLDER}/cover.jpg": {"kind": "cover", "id": "a1"}})
+        self.y2.write_record({f"{FOLDER}/cover.jpg": {
+            "kind": "cover", "id": "a1", "size": 3, **fingerprint(io.BytesIO(b"old"))}})
         self.assertEqual(self.send(self.upload())["failures"], [])
         self.assertEqual(sorted(self.y2.read_record()), [f"{FOLDER}/01 Title.mp3", cover])
 
@@ -266,7 +269,8 @@ class FolderFailureTest(PlayerTest):
     def send_songs(self, *songs):
         files, folders = self.y2.walk(RECORD_DIR)
         targets = on_card_spelling(target_paths(list(songs)), folders)
-        return self.send(*plan_uploads(list(songs), targets, self.y2.read_record(), files))
+        return self.send(*plan_uploads(list(songs), targets, self.y2.read_record(), files, card_check(self.y2),
+                                       {song.id for song in songs}))
 
     def put_folder(self, path):
         self.fake.path(path).mkdir(parents=True)
@@ -406,7 +410,8 @@ class FolderFailureTest(PlayerTest):
         song = self.lowborn()
         record = {old: {"kind": "song", "id": song.id, "source": "earlier"}}
         target = "SD Card/music/Anberlin/Lowborn/01 Song 1.mp3"
-        self.assertEqual(plan_uploads([song], {song.id: target}, record, {old})[0].replaces, [old])
+        uploads = plan_uploads([song], {song.id: target}, record, {old}, lambda *entry: True, {song.id})
+        self.assertEqual(uploads[0].replaces, [old])
 
 
 class JobTest(unittest.TestCase):

@@ -1,11 +1,14 @@
 """Pure rules: the music model, device paths, transcoding, missing information and sync plans."""
+import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
+from typing import BinaryIO
 
 MUSIC_ROOT = "SD Card/Music"
 BITRATE_LIMIT = 320_000
 MAX_FILE_BYTES = 2**31 - 1
+FINGERPRINT_BYTES = 65_536
 PLAYABLE = {"mp3", "flac", "wav", "aiff", "aif", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac"}
 PLAYABLE_CODECS = {"", "mp3", "flac", "vorbis", "opus", "alac", "aac"}
 UNKNOWN_ARTIST = "Unknown Artist"
@@ -48,6 +51,35 @@ class Upload:
     song: Song
     path: str
     replaces: list[str]
+    takes_over: str | None = None  # The copy of a song Emby no longer has, which this one is written over.
+    stale: list[str] = field(default_factory=list)  # Recorded paths whose file turned out not to be the app's.
+
+
+# Reads the start of a card file: path, expected length, number of bytes. None when the length differs.
+ReadStart = Callable[[str, int, int], bytes | None]
+# Whether the card file `listed` is the one the entry recorded at `recorded` describes.
+Proves = Callable[[str, str, dict], bool]
+
+
+def fingerprint(stream: BinaryIO) -> dict[str, str]:
+    """What a record entry holds to recognize the bytes of an uploaded file."""
+    start = stream.read(FINGERPRINT_BYTES)
+    head, whole = hashlib.sha256(start), hashlib.sha256(start)
+    while chunk := stream.read(1024 * 1024):
+        whole.update(chunk)
+    return {"head": head.hexdigest(), "sha256": whole.hexdigest()}
+
+
+def matches_card(entry: dict, recorded: str, listed: str, read_start: ReadStart) -> bool:
+    """Whether the card file `listed`, named by `recorded` ignoring case, holds what the entry describes.
+
+    An entry without a fingerprint has only a name and a length to go by, so its name must match exactly.
+    """
+    fingerprinted = "head" in entry
+    if not fingerprinted and recorded != listed:
+        return False
+    start = read_start(listed, entry.get("size"), FINGERPRINT_BYTES if fingerprinted else 0)
+    return start is not None and (not fingerprinted or hashlib.sha256(start).hexdigest() == entry["head"])
 
 
 def needs_transcode(song: Song) -> bool:
@@ -141,18 +173,35 @@ def in_music(path: str) -> bool:
     return path.casefold().startswith(f"{MUSIC_ROOT}/".casefold())
 
 
-def on_card_paths(record: dict, files: set[str]) -> dict:
-    """The record with each path spelled as the card lists it, its entry unchanged.
-
-    The card ignores case, so a recorded path that differs from a listed file only in case names that file.
-    A path the card does not list in any spelling stays as it is, and so does one whose file already has an
-    entry of its own.
-    """
+def listed_as(path: str, files: set[str]) -> str | None:
+    """The card file `path` names. The card ignores case, so it may be spelled differently."""
+    if path in files:
+        return path
     # Not casefold(): it also equates names such as "ß" and "ss", which the card keeps apart.
-    unrecorded = {path.lower(): path for path in files if path not in record}
+    return next((file for file in files if file.lower() == path.lower()), None)
+
+
+def on_card_paths(record: dict, files: set[str], proves: Proves) -> dict:
+    """The record keyed by each path as the card lists it, with at most one entry for each card file.
+
+    An entry that is the only one for a file, in the card's spelling, is taken as it is; whoever writes over
+    or deletes that file has to check it first. Otherwise only an entry that `proves` the file keeps it, the
+    one sent last if several do. A path the card does not list in any spelling stays as it is.
+    """
+    lowered = {file.lower(): file for file in files}
+    claims: dict[str, list[str]] = {}
     spelled = {}
     for path, entry in record.items():
-        spelled[path if path in files else unrecorded.pop(path.lower(), path)] = entry
+        listed = path if path in files else lowered.get(path.lower())
+        if listed is None:
+            spelled[path] = entry
+        else:
+            claims.setdefault(listed, []).append(path)
+    for listed, paths in claims.items():
+        if paths != [listed]:
+            paths = [path for path in paths if proves(path, listed, record[path])]
+        if paths:
+            spelled[listed] = record[max(paths, key=lambda p: (record[p].get("sent", 0), p == listed))]
     return spelled
 
 
@@ -166,39 +215,64 @@ def _safe_replacement(path: str, entry: dict) -> bool:
             and all(segment not in (".", "..") for segment in path.split("/")))
 
 
-def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, files: set[str]) -> list[Upload]:
+def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, files: set[str],
+                 proves: Proves, known: Collection[str]) -> list[Upload]:
     """Songs that are not on the device in their current form.
 
-    `record` maps device path to its entry and `files` holds every file now on the device. A file on the
-    device that this app did not send is never overwritten.
+    `record` maps device path to its entry, `files` holds every file now on the device and `known` the ids
+    of every song Emby has. A file on the device that this app did not send is never overwritten.
     """
-    record = on_card_paths(record, files)
+    record = on_card_paths(record, files, proves)
     by_id: dict[str, list[str]] = {}
     for path, entry in record.items():
-        if isinstance(entry, dict) and entry.get("kind") == "song" and isinstance(entry.get("id"), str):
+        if entry.get("kind") == "song" and isinstance(entry.get("id"), str):
             by_id.setdefault(entry["id"], []).append(path)
-    ours = {p.casefold(): e.get("id") for p, e in record.items() if isinstance(e, dict)}
-    foreign = {p.casefold() for p in files if p not in record}
+    stale: list[str] = []
+
+    def still_ours(path: str) -> bool:
+        """Checks a file that is about to be written over or deleted, and forgets an entry that fails."""
+        if path not in record:
+            return False
+        if path not in files or proves(path, path, record[path]):
+            return True
+        del record[path]
+        stale.append(path)
+        return False
+
     uploads = []
     for song in selected:
         sent = by_id.get(song.id, [])
-        if any(p in files and record[p].get("source") == song.source_sig for p in sent):
+        if any(p in files and record.get(p, {}).get("source") == song.source_sig for p in sent):
             continue
+        sent = [p for p in sent if still_ours(p)]
         # Writing under another spelling of a file sent before would give that one file two entries.
         target = recorded_spelling(targets[song.id], sent, files)
-        key = target.casefold()
-        if key in foreign or ours.get(key, song.id) != song.id:
-            target = _with_id(target, song.id)
+        takes_over = None
+        # A file ripped again can arrive under a new id. Its old copy is then written over, not kept beside it.
+        left_behind = next((p for p, e in record.items() if p.lower() == target.lower()
+                            and e.get("kind") == "song" and e.get("id") not in known), None)
+        if left_behind and still_ours(left_behind):
+            if left_behind in files:
+                target = takes_over = left_behind
+            else:
+                del record[left_behind]  # Nothing to write over; the planned spelling suits the card's folders.
+        if not takes_over:
+            key = target.casefold()
+            foreign = any(p.casefold() == key and p not in record for p in files)
+            others = any(p.casefold() == key and e.get("id") != song.id for p, e in record.items())
+            if foreign or others:
+                target = _with_id(target, song.id)
         replaces = [p for p in sent if p.casefold() != target.casefold()
                     and _safe_replacement(p, record[p])]
-        uploads.append(Upload(song, target, replaces))
+        uploads.append(Upload(song, target, replaces, takes_over, stale))
+        stale = []
     return uploads
 
 
 def sent_songs(record: dict, files: set[str]) -> dict[str, list[str]]:
-    """Song id to the recorded paths that still exist on the device, spelled as the card lists them."""
+    """Song id to the recorded paths that still exist on the device. `record` comes from on_card_paths()."""
     found: dict[str, list[str]] = {}
-    for path, entry in on_card_paths(record, files).items():
+    for path, entry in record.items():
         if entry.get("kind") == "song" and path in files:
             found.setdefault(entry["id"], []).append(path)
     return found
@@ -244,10 +318,9 @@ def card_files(record: dict, files: set[str], songs: list[Song]) -> list[dict]:
     """Every file on the card with how it relates to the sync.
 
     `state` is "synced" for a song still in Emby, "cover" for a picture the app sent, and "other" for the
-    rest. Only "other" audio files carry a guess.
+    rest. Only "other" audio files carry a guess. `record` comes from on_card_paths().
     """
     known = {s.id for s in songs}
-    record = on_card_paths(record, files)
     listed = []
     for path in sorted(files):
         entry = record.get(path, {})
