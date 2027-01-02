@@ -81,6 +81,9 @@ IP addresses and local names (`nas`, `nas.local`, `.lan`, `.internal`, `.home.ar
 - A missing title cannot be flagged, because Emby shows the file name instead.
 - Damaged files are found only among songs that are transcoded.
 - A hand-copied file that you matched is replaced if that song changes in Emby.
+- y2bridge recognizes the files it sent by their content, and reads a file only right before it would write over or delete it. A file that you changed or replaced under the same name still shows as on the Y2 until then. It is then left where it is, and the job says so. Ticking a file on the SD card page removes it, whatever it holds.
+- A file that you renamed, other than by changing its case, is listed as added by hand.
+- For files sent by an earlier version, and for matched files, only the name and size can be compared. y2bridge writes over or deletes such a file only if the name matches exactly, including case. If only the case differs, the song still counts as on the Y2; when it changes in Emby, remove the old copy on the SD card page, then send it again.
 - One source (Emby) and one firmware (Classy) so far.
 
 ## Develop

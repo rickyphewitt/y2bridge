@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from app import config, emby
 from app.damaged import DamagedFiles
 from app.fixes import FixedCovers
+from app.library import fingerprint
 from app.sync import run_sync
 from app.y2 import RECORD_PATH, RECORD_PATHS, Y2Client, Y2Error, player_url
 from tests.helpers import MP3_FRAME, FakeY2, asgi_request, make_song
@@ -69,6 +70,10 @@ class EmbyCoverTest(unittest.TestCase):
     def test_keeps_the_artist_id_for_links(self):
         self.assertEqual(emby._song({**EmbyTest.item, "AlbumArtists": [{"Name": "A", "Id": 4}]}).artist_id, "4")
         self.assertIsNone(emby._song(EmbyTest.item).artist_id)
+
+    def test_signature_ignores_the_modification_date(self):
+        dated = [emby._song({**EmbyTest.item, "DateModified": f"2027-01-0{day}T00:00:00Z"}) for day in (1, 2)]
+        self.assertEqual(dated[0].source_sig, dated[1].source_sig)
 
     def test_signature_follows_values_and_cover(self):
         base = emby._song(EmbyTest.item).source_sig
@@ -306,7 +311,7 @@ class CardSpellingRouteTest(unittest.TestCase):
         details = dict(album_artist="Anberlin", album="Lowborn", size=len(MP3_FRAME * 400))
         song = make_song(id="1", title="T", **details)
         new = make_song(id="2", title="U", track=2, **details)
-        entry = {"kind": "song", "id": "1", "source": song.source_sig, "matched": True}
+        entry = {"kind": "song", "id": "1", "source": song.source_sig, "size": 5, **fingerprint(io.BytesIO(b"music"))}
         y2.upload(self.listed, b"music")
         y2.write_record({self.recorded: entry})
         saved = dict(main._songs)

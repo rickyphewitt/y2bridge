@@ -1,7 +1,13 @@
+import time
 import unittest
 
 from app import library
 from tests.helpers import make_song
+
+
+def proven(recorded, listed, entry):
+    """Stands for a card file that holds exactly what the entry describes."""
+    return True
 
 
 class TranscodeRuleTest(unittest.TestCase):
@@ -48,12 +54,27 @@ class PathTest(unittest.TestCase):
         self.assertTrue(path.endswith("01 Title.mp3"))
 
 
+class PlanTimeTest(unittest.TestCase):
+    def test_planning_many_songs_for_a_full_card_is_quick(self):
+        record = {f"SD Card/Music/Old/{n}.mp3": {"kind": "song", "id": f"old{n}", "source": "s1", "head": "x"}
+                  for n in range(14_000)}
+        songs = [make_song(id=f"new{n}") for n in range(500)]
+        targets = {song.id: f"SD Card/Music/New/{song.id}.mp3" for song in songs}
+        files, known = set(record), {song.id for song in songs} | {e["id"] for e in record.values()}
+        start = time.perf_counter()
+        uploads = library.plan_uploads(songs, targets, library.on_card_paths(record, files, proven), files, known)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(len(uploads), 500)
+        # Far above what an index takes, and far below a scan of the card for every song.
+        self.assertLess(elapsed, 1.0)
+
+
 class PlanTest(unittest.TestCase):
     target = "SD Card/Music/Artist/Album/01 Title.mp3"
 
     def plan(self, record, files, **changes):
         song = make_song(**changes)
-        return library.plan_uploads([song], {song.id: self.target}, record, files)
+        return library.plan_uploads([song], {song.id: self.target}, record, files, {song.id})
 
     def entry(self, **changes):
         return {"kind": "song", "id": "1", "source": "s1", **changes}
@@ -97,19 +118,26 @@ class DeviceViewTest(unittest.TestCase):
     def test_a_recorded_path_counts_when_the_card_spells_it_differently(self):
         record = {"SD Card/Music/Artist/a.mp3": {"kind": "song", "id": "1", "matched": True}}
         files = {"SD Card/Music/artist/a.mp3"}
-        self.assertEqual(library.sent_songs(record, files), {"1": ["SD Card/Music/artist/a.mp3"]})
-        self.assertEqual(library.on_card_paths(record, files),
+        spelled = library.on_card_paths(record, files, proven)
+        self.assertEqual(library.sent_songs(spelled, files), {"1": ["SD Card/Music/artist/a.mp3"]})
+        self.assertEqual(spelled,
                          {"SD Card/Music/artist/a.mp3": {"kind": "song", "id": "1", "matched": True}})
         self.assertEqual(list(record), ["SD Card/Music/Artist/a.mp3"])
-        self.assertEqual(library.card_files(record, files, [make_song()])[0]["state"], "synced")
+        self.assertEqual(library.card_files(spelled, files, [make_song()])[0]["state"], "synced")
 
-    def test_an_exactly_recorded_file_is_not_given_to_another_spelling(self):
-        record = {"SD Card/A.mp3": {"id": "1"}, "SD Card/a.mp3": {"id": "2"}}
-        self.assertEqual(library.on_card_paths(record, {"SD Card/a.mp3"}), record)
+    def test_two_entries_for_one_file_leave_the_one_sent_last(self):
+        record = {"SD Card/A.mp3": {"id": "1", "sent": 2}, "SD Card/a.mp3": {"id": "2", "sent": 1}}
+        self.assertEqual(library.on_card_paths(record, {"SD Card/a.mp3"}, proven),
+                         {"SD Card/a.mp3": {"id": "1", "sent": 2}})
+
+    def test_two_entries_for_one_file_leave_only_the_one_that_proves_it(self):
+        record = {"SD Card/A.mp3": {"id": "1", "sent": 2}, "SD Card/a.mp3": {"id": "2", "sent": 1}}
+        spelled = library.on_card_paths(record, {"SD Card/a.mp3"}, lambda recorded, listed, entry: entry["id"] == "2")
+        self.assertEqual(spelled, {"SD Card/a.mp3": {"id": "2", "sent": 1}})
 
     def test_names_the_card_keeps_apart_are_not_matched(self):
         record = {"SD Card/Straße.mp3": {"kind": "song", "id": "1"}}
-        self.assertEqual(library.sent_songs(record, {"SD Card/Strasse.mp3"}), {})
+        self.assertEqual(library.on_card_paths(record, {"SD Card/Strasse.mp3"}, proven), record)
 
     def test_card_files_are_labelled_by_how_they_relate_to_the_sync(self):
         record = {"SD Card/a.mp3": {"kind": "song", "id": "1"}, "SD Card/gone.mp3": {"kind": "song", "id": "9"},

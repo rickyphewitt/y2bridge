@@ -17,7 +17,7 @@ from . import config, library, tags
 from .emby import EmbyClient, EmbyError
 from .damaged import DamagedFiles
 from .fixes import FixedCovers
-from .sync import Busy, Job, run_removal, run_sync
+from .sync import Busy, Job, card_check, run_removal, run_sync
 from .y2 import RECORD_DIR, RECORD_PATHS, Y2Client, Y2Error, player_url
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -176,6 +176,11 @@ class Paths(BaseModel):
     paths: list[str]
 
 
+class Removal(Paths):
+    # The songs being removed. Without them, every listed file goes, whatever it holds.
+    ids: list[str] | None = None
+
+
 class Link(BaseModel):
     path: str
     id: str
@@ -203,12 +208,12 @@ def get_library(x_y2_url: str = Header("")):
     try:
         y2 = player(x_y2_url)
         y2.check()
-        record, files = y2.read_record(), y2.files(RECORD_DIR)
+        files = y2.files(RECORD_DIR)
+        record = library.on_card_paths(y2.read_record(), files, card_check(y2))
     except HTTPException as error:
         device_error = error.detail
     except Y2Error as error:
         device_error = str(error)
-    record = library.on_card_paths(record, files)
     on_device = library.sent_songs(record, files)
     damaged = damaged_files.current(known)
     listed = [{
@@ -242,7 +247,8 @@ def refresh_library():
 def card(y2: Y2Client = Depends(player)):
     y2.check()
     files = y2.files(RECORD_DIR) - RECORD_PATHS
-    return {"files": library.card_files(y2.read_record(), files, list(songs().values()))}
+    record = library.on_card_paths(y2.read_record(), files, card_check(y2))
+    return {"files": library.card_files(record, files, list(songs().values()))}
 
 
 @app.post("/api/match")
@@ -255,10 +261,11 @@ def match(body: Links, y2: Y2Client = Depends(player)):
     chosen = {s.id: s for s in pick([link.id for link in body.links])}
     y2.check()
     files = y2.files(RECORD_DIR)
-    record = library.on_card_paths(y2.read_record(), files)
+    record = library.on_card_paths(y2.read_record(), files, card_check(y2))
     for link in body.links:
         if link.path not in files or not library.is_audio(link.path):
             raise HTTPException(400, f"Not a music file on the player: {link.path}")
+        library.forget(record, link.path)  # The user's choice replaces an entry under another spelling.
         record[link.path] = {
             "kind": "song", "id": link.id, "size": y2.size(link.path), "format": link.path.rsplit(".", 1)[-1],
             "sent": int(time.time()), "source": chosen[link.id].source_sig, "matched": True,
@@ -280,25 +287,35 @@ def space(y2: Y2Client = Depends(player)):
 
 
 def plan(ids: list[str], y2: Y2Client) -> list[library.Upload]:
+    return plan_send(ids, y2)[0]
+
+
+def plan_send(ids: list[str], y2: Y2Client) -> tuple[list[library.Upload], list[str]]:
+    """The uploads for these songs, and the old copies the user has to remove before the rest can be sent."""
     # Read Emby again, so that edits made there since the page loaded are sent.
     songs(reload=True)
     selected = pick(ids)
     y2.check()
     record = y2.read_record()
     files, folders = y2.walk(RECORD_DIR)
-    targets = library.on_card_spelling(library.target_paths(list(songs().values())), folders)
-    return library.plan_uploads(selected, targets, record, files)
+    known = songs()
+    targets = library.on_card_spelling(library.target_paths(list(known.values())), folders)
+    # A plan reads no file: the job checks each one before it writes over or deletes it.
+    record = library.on_card_paths(record, files, card_check(y2, content=False))
+    uploads = library.plan_uploads(selected, targets, record, files, known)
+    return uploads, library.old_copies(selected, record, files)
 
 
 @app.post("/api/sync/preview")
 def preview(body: Ids, y2: Y2Client = Depends(player)):
-    uploads = plan(body.ids, y2)
+    uploads, old_copies = plan_send(body.ids, y2)
     damaged = damaged_files.current(songs())
     return {
         "add": [{"damaged": u.song.id in damaged, "path": u.path, "transcode": library.needs_transcode(u.song),
                  "from": u.song.extension, "to": u.path.rsplit(".", 1)[-1],
-                 "missing": u.song.missing} for u in uploads],
+                 "missing": u.song.missing, "takes_over": u.takes_over} for u in uploads],
         "remove": [p for u in uploads for p in u.replaces],
+        "notes": [f"Remove the old copy at {p} on the SD card page to send the new one" for p in old_copies],
         "bytes": sum(library.estimated_size(u.song) for u in uploads),
     }
 
@@ -314,12 +331,13 @@ def sync(body: Ids, y2: Y2Client = Depends(player)):
 def remove_preview(body: Ids, y2: Y2Client = Depends(player)):
     pick(body.ids)
     y2.check()
-    on_device = library.sent_songs(y2.read_record(), y2.files(RECORD_DIR))
-    return {"paths": sorted(p for i in body.ids for p in on_device.get(i, []))}
+    files = y2.files(RECORD_DIR)
+    paths, other_spelling = library.removal_offer(set(body.ids), y2.read_record(), files)
+    return {"paths": paths, "other_spelling": other_spelling}
 
 
 @app.post("/api/remove")
-def remove(body: Paths, y2: Y2Client = Depends(player)):
+def remove(body: Removal, y2: Y2Client = Depends(player)):
     if any(path in RECORD_PATHS for path in body.paths):
         raise HTTPException(400, "The app's record cannot be removed")
     y2.check()
@@ -327,7 +345,8 @@ def remove(body: Paths, y2: Y2Client = Depends(player)):
     unknown = [p for p in body.paths if p not in files]
     if unknown:
         raise HTTPException(400, f"Not a file on the SD card: {unknown[0]}")
-    job.start(len(body.paths), lambda state: run_removal(state, body.paths, y2))
+    ids = None if body.ids is None else set(body.ids)
+    job.start(len(body.paths), lambda state: run_removal(state, body.paths, y2, ids))
     return {"total": len(body.paths)}
 
 

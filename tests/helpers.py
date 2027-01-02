@@ -2,6 +2,7 @@
 import asyncio
 import http.server
 import json
+import select
 import shutil
 import struct
 import threading
@@ -88,6 +89,7 @@ class FakeY2:
         self.replace_fails = None  # The one path whose upload cannot be put in place.
         self.replace_reply = "Could not replace file"  # What is said about that upload.
         self.create_route = False
+        self.file_reads: list[tuple[str, int]] = []  # Path and bytes taken by each GET /api/file.
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -99,6 +101,26 @@ class FakeY2:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def send_file(self, web_path):
+                """Sends the first 64 KiB, and the rest only to a client that stays connected for it."""
+                data = fake.path(web_path).read_bytes()
+                start = data[:65_536]
+                number = len(fake.file_reads)
+                fake.file_reads.append((web_path, len(start)))
+                self.close_connection = True
+                try:
+                    self.send_response(200)
+                    self.send_header("Connection", "close")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(start)
+                    # The client sends nothing more, so its socket turns readable only when it hangs up.
+                    if len(data) > len(start) and not select.select([self.connection], [], [], 1)[0]:
+                        fake.file_reads[number] = (web_path, len(data))
+                        self.wfile.write(data[len(start):])
+                except ConnectionError:
+                    pass
 
             def handle_route(self):
                 url = urlsplit(self.path)
@@ -112,6 +134,8 @@ class FakeY2:
                     entries = sorted(folder.iterdir()) if folder.is_dir() else []
                     listing = [{"name": e.name, "isDir": e.is_dir()} for e in entries]
                     return self.reply(200, json.dumps(listing).encode())
+                if route == "GET /api/file" and fake.path(query["path"]).is_file():
+                    return self.send_file(query["path"])
                 if route in ("GET /api/download", "GET /api/file"):
                     target = fake.path(query["path"])
                     return self.reply(200, target.read_bytes()) if target.is_file() else self.reply(404)
