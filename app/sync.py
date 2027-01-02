@@ -4,6 +4,7 @@ import logging
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import mutagen
@@ -13,7 +14,7 @@ from .damaged import DamagedFiles
 from .emby import EmbyClient
 from .fixes import FixedCovers
 from .library import (MAX_FILE_BYTES, Claim, Proves, Song, Upload, blocking_file, fingerprint, folders_above, forget,
-                      listed_as, matches_card, needs_transcode, on_card_paths)
+                      listed_as, matches_card, may_be_taken_over, needs_transcode, on_card_paths, with_id)
 from .y2 import (RECORD_DIR, RECORD_PATHS, FileNotWritten, FolderNotCreated, ParentsNotCreated, PathBlocked,
                  WriteRefused, Y2Client, Y2Error, Y2Full)
 
@@ -62,14 +63,14 @@ class NotOurs(Exception):
     """The file about to be written over is not the one the app sent."""
 
     def __init__(self, path: str):
-        super().__init__(f"{path} is not a file y2bridge sent, so it was left alone")
+        super().__init__(f"Left alone: {path} is not the copy y2bridge sent")
 
 
-def card_check(y2: Y2Client) -> Proves:
-    """Checks record entries against the files on this player."""
+def card_check(y2: Y2Client, content: bool = True) -> Proves:
+    """Checks record entries against the files on this player, by length alone without `content`."""
     def proves(recorded: str, listed: str, entry: dict) -> Claim:
-        claim = matches_card(entry, recorded, listed, y2.read_start)
-        results = {Claim.OURS: "matches the record", Claim.HELD: "matches only by size and by name ignoring case",
+        claim = matches_card(entry, recorded, listed, y2.read_start, content)
+        results = {Claim.OURS: "matches the record" if content else "has the recorded size", Claim.HELD: "matches only by size and by name ignoring case",
                    Claim.FOREIGN: "does not match the record"}
         log.debug("Checked %s: %s", listed, results[claim])
         return claim
@@ -105,6 +106,22 @@ def _failure(item: str, error: Exception, upload: Upload | None = None) -> dict:
     kind = next((name for type_, name in FAILURE_KINDS if isinstance(error, type_)), "failed")
     message = _write_failure(error, upload) if isinstance(error, WriteRefused) else str(error)
     return {"item": item, "error": message, "kind": kind}
+
+
+def _left_alone(item: str, path: str) -> dict:
+    """The job's report of a file it did not touch, while the rest of the item went ahead."""
+    return {"item": item, "error": str(NotOurs(path)), "kind": "left_alone"}
+
+
+def _in_the_way(path: str, record: dict, files: set[str], proves: Proves, takeover: bool) -> str | None:
+    """The card file `path` names, if it must not be written over. An entry that fails the check is forgotten."""
+    there = listed_as(path, files)
+    if not there:
+        return None
+    if there in record and proves(there, there, record[there]):
+        return there if takeover and not may_be_taken_over(record[there]) else None
+    record.pop(there, None)
+    return there
 
 
 def _transcode(song: Song, file: Path, emby: EmbyClient) -> None:
@@ -228,12 +245,13 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
                 blocked = blocking_file(upload.path, files)
                 if blocked:
                     raise PathBlocked(*blocked)
-                for path in upload.stale:
-                    record.pop(path, None)
-                there = listed_as(upload.path, files)
-                if there and not (there in record and proves(there, there, record[there])):
-                    record.pop(there, None)
-                    raise NotOurs(there)
+                there = _in_the_way(upload.path, record, files, proves, upload.takes_over is not None)
+                if there:
+                    state["failures"].append(_left_alone(state["current"], there))
+                    upload = replace(upload, path=with_id(upload.path, song.id), takes_over=None)
+                    there = _in_the_way(upload.path, record, files, proves, False)
+                    if there:
+                        raise NotOurs(there)
                 sent = _send(upload, emby, y2, fixed, Path(workdir), folders)
                 _keep(record, upload.path, {
                     "kind": "song", "id": song.id, **sent,
@@ -245,13 +263,20 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
                 state["unsent"].remove(song.id)
                 damaged.remove(song.id)
                 for old in upload.replaces:
+                    if old.lower() == upload.path.lower():
+                        continue  # The song was just written there.
                     if old in files and not (old in record and proves(old, old, record[old])):
+                        state["failures"].append(_left_alone(state["current"], old))
                         if record.pop(old, None):
                             y2.write_record(record)
                         continue
-                    _delete(old, record, files, y2, proves)
+                    cover = _delete(old, record, files, y2, proves)
+                    if cover:
+                        state["failures"].append(_left_alone(state["current"], cover))
                 if folder not in covered:
-                    _send_folder_cover(folder, song, record, files, emby, y2, proves)
+                    cover = _send_folder_cover(folder, song, record, files, emby, y2, proves)
+                    if cover:
+                        state["failures"].append(_left_alone(state["current"], cover))
                     covered.add(folder)
             except Y2Full as error:
                 log.warning("Stopped at %s: %s", song.path, error)
@@ -286,15 +311,16 @@ def _keep(record: dict, path: str, entry: dict) -> None:
 
 
 def _send_folder_cover(folder: str, song: Song, record: dict, files: set[str],
-                       emby: EmbyClient, y2: Y2Client, proves: Proves) -> None:
+                       emby: EmbyClient, y2: Y2Client, proves: Proves) -> str | None:
+    """Puts the album's cover in `folder`. Returns a cover sent earlier that has changed and was left alone."""
     there = listed_as(f"{folder}/cover.jpg", files)
     if there:
         if record.get(there, {}).get("kind") != "cover":
-            return  # Someone else's picture.
+            return None  # Someone else's picture.
         if not proves(there, there, record[there]):
             del record[there]
             y2.write_record(record)
-            return
+            return there
     path = there or f"{folder}/cover.jpg"
     cover = _cover(song, emby)
     if cover:
@@ -303,9 +329,11 @@ def _send_folder_cover(folder: str, song: Song, record: dict, files: set[str],
         _keep(record, path, {"kind": "cover", "id": song.album_id, **sent, "sent": int(time.time())})
         files.add(path)
         y2.write_record(record)
+    return None
 
 
-def _delete(path: str, record: dict, files: set[str], y2: Y2Client, proves: Proves) -> None:
+def _delete(path: str, record: dict, files: set[str], y2: Y2Client, proves: Proves) -> str | None:
+    """Deletes a file, and its folder's cover once that is all there is. Returns a changed cover left alone."""
     if not path.startswith(RECORD_DIR + "/") or path in RECORD_PATHS:
         raise ValueError("Only files on the SD card can be removed, and not the app's record")
     if path in files:
@@ -319,21 +347,33 @@ def _delete(path: str, record: dict, files: set[str], y2: Y2Client, proves: Prov
     cover = listed_as(f"{folder}/cover.jpg", files)
     if record.get(cover, {}).get("kind") == "cover" and [f for f in files if f.startswith(folder + "/")] == [cover]:
         if proves(cover, cover, record[cover]):
-            _delete(cover, record, files, y2, proves)
-            return
+            return _delete(cover, record, files, y2, proves)
         del record[cover]
         y2.write_record(record)
+        return cover  # The folder still holds it, so there is nothing to prune.
     y2.prune(path)
+    return None
 
 
-def run_removal(state: dict, paths: list[str], y2: Y2Client) -> None:
+def run_removal(state: dict, paths: list[str], y2: Y2Client, ids: set[str] | None = None) -> None:
+    """Deletes `paths`. With `ids`, only a file that still is the app's copy of one of those songs goes."""
     files = y2.files(RECORD_DIR)
     proves = card_check(y2)
     record = on_card_paths(y2.read_record(), files, proves)
     for path in paths:
         state["current"] = path
         try:
-            _delete(path, record, files, y2, proves)
+            left = None
+            if ids is not None and path in files:
+                passes = path in record and proves(path, path, record[path])
+                if not (passes and record[path].get("kind") == "song" and record[path].get("id") in ids):
+                    left = path
+                    if not passes and record.pop(path, None):
+                        y2.write_record(record)
+            if not left:
+                left = _delete(path, record, files, y2, proves)
+            if left:
+                state["failures"].append(_left_alone(path, left))
         except Exception as error:
             log.warning("Could not remove %s: %s", path, error)
             state["failures"].append(_failure(path, error))

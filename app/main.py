@@ -176,6 +176,11 @@ class Paths(BaseModel):
     paths: list[str]
 
 
+class Removal(Paths):
+    # The songs being removed. Without them, every listed file goes, whatever it holds.
+    ids: list[str] | None = None
+
+
 class Link(BaseModel):
     path: str
     id: str
@@ -295,9 +300,10 @@ def plan_send(ids: list[str], y2: Y2Client) -> tuple[list[library.Upload], list[
     files, folders = y2.walk(RECORD_DIR)
     known = songs()
     targets = library.on_card_spelling(library.target_paths(list(known.values())), folders)
-    proves = card_check(y2)
-    uploads = library.plan_uploads(selected, targets, record, files, proves, known)
-    return uploads, library.old_copies(selected, library.on_card_paths(record, files, proves), files)
+    # A plan reads no file: the job checks each one before it writes over or deletes it.
+    record = library.on_card_paths(record, files, card_check(y2, content=False))
+    uploads = library.plan_uploads(selected, targets, record, files, known)
+    return uploads, library.old_copies(selected, record, files)
 
 
 @app.post("/api/sync/preview")
@@ -326,17 +332,12 @@ def remove_preview(body: Ids, y2: Y2Client = Depends(player)):
     pick(body.ids)
     y2.check()
     files = y2.files(RECORD_DIR)
-    proves = card_check(y2)
-    record = library.on_card_paths(y2.read_record(), files, proves)
-    on_device = library.sent_songs(record, files)
-    # Only files that still hold what was sent are offered for removal. A path the card spells differently is
-    # never offered: the card would answer for it, but that file is not the app's to delete.
-    sent = (p for i in body.ids for p in on_device.get(i, []))
-    return {"paths": sorted(p for p in sent if p in files and proves(p, p, record[p]))}
+    paths, other_spelling = library.removal_offer(set(body.ids), y2.read_record(), files)
+    return {"paths": paths, "other_spelling": other_spelling}
 
 
 @app.post("/api/remove")
-def remove(body: Paths, y2: Y2Client = Depends(player)):
+def remove(body: Removal, y2: Y2Client = Depends(player)):
     if any(path in RECORD_PATHS for path in body.paths):
         raise HTTPException(400, "The app's record cannot be removed")
     y2.check()
@@ -344,7 +345,8 @@ def remove(body: Paths, y2: Y2Client = Depends(player)):
     unknown = [p for p in body.paths if p not in files]
     if unknown:
         raise HTTPException(400, f"Not a file on the SD card: {unknown[0]}")
-    job.start(len(body.paths), lambda state: run_removal(state, body.paths, y2))
+    ids = None if body.ids is None else set(body.ids)
+    job.start(len(body.paths), lambda state: run_removal(state, body.paths, y2, ids))
     return {"total": len(body.paths)}
 
 

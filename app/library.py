@@ -53,7 +53,6 @@ class Upload:
     path: str
     replaces: list[str]
     takes_over: str | None = None  # The copy of a song Emby no longer has, which this one is written over.
-    stale: list[str] = field(default_factory=list)  # Recorded paths whose file turned out not to be the app's.
 
 
 class Claim(Enum):
@@ -84,17 +83,28 @@ def fingerprint(stream: BinaryIO) -> dict[str, str]:
     return {"head": head.hexdigest(), "sha256": whole.hexdigest()}
 
 
-def matches_card(entry: dict, recorded: str, listed: str, read_start: ReadStart) -> Claim:
+def matches_card(entry: dict, recorded: str, listed: str, read_start: ReadStart, content: bool = True) -> Claim:
     """What the entry says about the card file `listed`, which `recorded` names ignoring case.
 
     An entry without a fingerprint has only a name and a length to go by. If the name differs in case, a file of
     that length counts as the song being on the player, but is not the app's to change.
+
+    Without `content` no bytes are read, so a fingerprint is taken on trust. That is enough to show or plan,
+    never to write over or delete a file.
     """
     fingerprinted = "head" in entry
-    start = read_start(listed, entry.get("size"), FINGERPRINT_BYTES if fingerprinted else 0)
-    if start is None or (fingerprinted and hashlib.sha256(start).hexdigest() != entry["head"]):
+    start = read_start(listed, entry.get("size"), FINGERPRINT_BYTES if fingerprinted and content else 0)
+    if start is None or (fingerprinted and content and hashlib.sha256(start).hexdigest() != entry["head"]):
         return Claim.FOREIGN
     return Claim.OURS if fingerprinted or recorded == listed else Claim.HELD
+
+
+def may_be_taken_over(entry: dict) -> bool:
+    """Whether a song that arrives under a new id may be written over the file this entry describes.
+
+    Only a fingerprint can show that the app sent those bytes. A file the user matched by hand is theirs.
+    """
+    return "head" in entry and not entry.get("matched")
 
 
 def needs_transcode(song: Song) -> bool:
@@ -121,7 +131,7 @@ def safe_name(text: str, fallback: str = "_") -> str:
     return cleaned or fallback
 
 
-def _with_id(path: str, song_id: str) -> str:
+def with_id(path: str, song_id: str) -> str:
     stem, extension = path.rsplit(".", 1)
     return f"{stem} ({safe_name(song_id)}).{extension}"
 
@@ -143,7 +153,7 @@ def target_paths(songs: list[Song]) -> dict[str, str]:
         extension = "mp3" if needs_transcode(song) else song.extension
         path = f"{folder}/{stem}.{extension}"
         if path.casefold() in taken:
-            path = _with_id(path, song.id)
+            path = with_id(path, song.id)
         taken.add(path.casefold())
         paths[song.id] = path
     return paths
@@ -267,32 +277,30 @@ def _safe_replacement(path: str, entry: dict) -> bool:
             and all(segment not in (".", "..") for segment in path.split("/")))
 
 
+def path_index(*groups: Iterable[str]) -> dict[str, list[str]]:
+    """The paths in `groups` under each name the card could take for the same one, in the order given."""
+    index: dict[str, list[str]] = {}
+    for path in dict.fromkeys(path for group in groups for path in group):
+        index.setdefault(path.casefold(), []).append(path)
+    return index
+
+
 def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, files: set[str],
-                 proves: Proves, known: Collection[str]) -> list[Upload]:
+                 known: Collection[str]) -> list[Upload]:
     """Songs that are not on the device in their current form.
 
-    `record` maps device path to its entry, `files` holds every file now on the device and `known` the ids
-    of every song Emby has. A file on the device that this app did not send is never overwritten.
+    `record` comes from on_card_paths(), `files` holds every file now on the device and `known` the ids of
+    every song Emby has. A file on the device that this app did not send is never planned to be written over.
+    Nothing is read from the device here: the job checks a file before it writes over or deletes it.
     """
-    record = on_card_paths(record, files, proves)
+    record = dict(record)
     # Entries whose file is listed in another spelling: their songs are on the player, but must be left alone.
     held = {path for path, listed in on_card(record, files).items() if path != listed}
     by_id: dict[str, list[str]] = {}
     for path, entry in record.items():
         if entry.get("kind") == "song" and isinstance(entry.get("id"), str):
             by_id.setdefault(entry["id"], []).append(path)
-    stale: list[str] = []
-
-    def still_ours(path: str) -> bool:
-        """Checks a file that is about to be written over or deleted, and forgets an entry that fails."""
-        if path not in record:
-            return False
-        if path not in files or proves(path, path, record[path]):
-            return True
-        del record[path]
-        stale.append(path)
-        return False
-
+    named = path_index(record, files)
     uploads = []
     for song in selected:
         sent = by_id.get(song.id, [])
@@ -300,29 +308,48 @@ def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, fi
             continue
         if any(p in held for p in sent) and not any(p in files for p in sent):
             continue  # A changed song whose only copy may not be written over: old_copies() reports it.
-        sent = [p for p in sent if p not in held and still_ours(p)]
+        sent = [p for p in sent if p not in held and p in record]
         # Writing under another spelling of a file sent before would give that one file two entries.
         target = recorded_spelling(targets[song.id], sent, files)
         takes_over = None
         # A file ripped again can arrive under a new id. Its old copy is then written over, not kept beside it.
-        left_behind = next((p for p, e in record.items() if p.lower() == target.lower()
-                            and p not in held and e.get("kind") == "song" and e.get("id") not in known), None)
-        if left_behind and still_ours(left_behind):
-            if left_behind in files:
-                target = takes_over = left_behind
-            else:
-                del record[left_behind]  # Nothing to write over; the planned spelling suits the card's folders.
+        left_behind = next((p for p in named.get(target.casefold(), []) if p.lower() == target.lower()
+                            and p in record and p not in held and record[p].get("kind") == "song"
+                            and record[p].get("id") not in known), None)
+        if left_behind and left_behind not in files:
+            del record[left_behind]  # Nothing to write over; the planned spelling suits the card's folders.
+        elif left_behind and may_be_taken_over(record[left_behind]):
+            target = takes_over = left_behind
         if not takes_over:
-            key = target.casefold()
-            foreign = any(p.casefold() == key and p not in record for p in files)
-            others = any(p.casefold() == key and e.get("id") != song.id for p, e in record.items())
+            same_name = named.get(target.casefold(), [])
+            foreign = any(p in files and p not in record for p in same_name)
+            others = any(p in record and record[p].get("id") != song.id for p in same_name)
             if foreign or others:
-                target = _with_id(target, song.id)
+                target = with_id(target, song.id)
         replaces = [p for p in sent if p.casefold() != target.casefold()
                     and _safe_replacement(p, record[p])]
-        uploads.append(Upload(song, target, replaces, takes_over, stale))
-        stale = []
+        uploads.append(Upload(song, target, replaces, takes_over))
     return uploads
+
+
+def removal_offer(ids: set[str], record: dict, files: set[str]) -> tuple[list[str], bool]:
+    """The card files to offer for removing these songs, judged without reading any of them.
+
+    The second value says that nothing is offered because every one of the songs is on the card only under
+    another spelling of its recorded name, which the app may not delete.
+    """
+    offered: set[str] = set()
+    held: set[str] = set()
+    for path, listed in on_card(record, files).items():
+        entry = record[path]
+        if entry.get("kind") != "song" or entry.get("id") not in ids:
+            continue
+        claim = matches_card(entry, path, listed, lambda *_: b"", content=False)
+        if claim:
+            offered.add(listed)
+        elif claim is Claim.HELD:
+            held.add(entry["id"])
+    return sorted(offered), not offered and bool(ids) and held == ids
 
 
 def sent_songs(record: dict, files: set[str]) -> dict[str, list[str]]:

@@ -520,8 +520,12 @@ function jobSummary(state) {
     return `Stopped after ${state.done} of ${state.total}. ${full.error}` + (refused ? ` ${refused.error}` : "");
   }
   const damaged = state.failures.filter((f) => f.kind === "source_damaged").length;
+  // A file left alone is reported, but the song or removal it belongs to did not fail.
+  const left = state.failures.filter((f) => f.kind === "left_alone").length;
+  const failed = state.failures.length - left;
   return (refused ? `${refused.error}. ` : "")
-    + `Finished ${state.done} of ${state.total}. ${state.failures.length ? `${state.failures.length} failed.` : "No failures."} `
+    + `Finished ${state.done} of ${state.total}. ${failed ? `${failed} failed.` : "No failures."} `
+    + (left ? `Left alone: ${left}. ` : "")
     + (damaged ? `${damaged} damaged, see Damaged files. ` : "")
     + "Turn the Web Server off on the Y2 to refresh its library.";
 }
@@ -578,13 +582,13 @@ async function send() {
     }) }));
 }
 
-async function removeFiles(paths, page) {
+async function removeFiles(paths, page, ids) {
   if (!paths.length) { say(`Nothing on the ${page} page is on the Y2`, "warning"); return; }
   const listed = paths.slice(0, 10).join("\n");
   const remaining = paths.length - 10;
   const more = remaining > 0 ? `\nand ${remaining} more` : "";
   if (!window.confirm(`Remove ${paths.length} files from the Y2?\n\n${listed}${more}`)) return;
-  await whileBusy("Removing…", () => api("/api/remove", { paths }));
+  await whileBusy("Removing…", () => api("/api/remove", { paths, ids }));
   await watch();
 }
 
@@ -718,11 +722,15 @@ $("#remove").addEventListener("click", guard(async () => {
     return;
   }
   if (!target.ids.length) { warnNothingTicked(); return; }
-  let paths;
+  let offer;
   await whileBusy("Checking the Y2…", async () => {
-    ({ paths } = await api("/api/remove/preview", { ids: target.ids }));
+    offer = await api("/api/remove/preview", { ids: target.ids });
   });
-  await removeFiles(paths, target.page);
+  if (offer.other_spelling) {
+    say("These songs are on the Y2 under another spelling. Remove them on the SD card page.", "warning");
+    return;
+  }
+  await removeFiles(offer.paths, target.page, target.ids);
 }));
 $("#match-all").addEventListener("click", guard(async () => {
   const links = cardFiles.filter((f) => f.guess).map((f) => ({ path: f.path, id: f.guess }));

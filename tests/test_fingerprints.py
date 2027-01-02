@@ -12,6 +12,12 @@ from app.y2 import RECORD_DIR
 from tests.helpers import JPEG, MP3_FRAME, make_song
 from tests.test_sync import FakeEmby, PlayerTest
 
+
+
+def left_alone(path):
+    return f"Left alone: {path} is not the copy y2bridge sent"
+
+
 ENVIRONMENT = {"EMBY_URL": "http://emby.test/", "EMBY_API_KEY": "key", "DATA_DIR": tempfile.gettempdir()}
 
 with mock.patch.dict(os.environ, ENVIRONMENT):
@@ -63,14 +69,17 @@ class CardTest(PlayerTest):
         if record is not None:
             self.y2.write_record(record)
 
-    def sync(self, *ids):
+    def sync(self, *ids, leaving=()):
         state = self.send(*main.plan(list(ids), self.y2))
-        self.assertEqual(state["failures"], [])
+        self.assert_reported(state, leaving)
 
-    def remove(self, *paths):
+    def remove(self, *paths, ids=None, leaving=()):
         state = {"done": 0, "failures": [], "current": ""}
-        run_removal(state, list(paths), self.y2)
-        self.assertEqual(state["failures"], [])
+        run_removal(state, list(paths), self.y2, ids)
+        self.assert_reported(state, leaving)
+
+    def assert_reported(self, state, leaving):
+        self.assertEqual([f["error"] for f in state["failures"]], [left_alone(path) for path in leaving])
 
     def read(self, path):
         return self.fake.path(path).read_bytes()
@@ -134,12 +143,12 @@ class HandCopyTest(CardTest):
         self.assertEqual([(f["path"], f["state"]) for f in listed], [(HAND, "other")])
         self.assertEqual(self.shown(), {"1": ("off", False)})
 
-    def test_is_not_offered_for_removal(self):
-        self.assertEqual(self.offered_for_removal("1"), [])
+    def test_is_not_deleted_by_a_removal_of_the_song(self):
+        self.remove(*self.offered_for_removal("1"), ids={"1"}, leaving=[HAND])
         self.assertEqual(self.read(HAND), OTHER)
 
     def test_is_not_written_over_and_the_entry_is_dropped(self):
-        self.sync("1")
+        self.sync("1", leaving=[HAND])
         self.assertEqual(self.read(HAND), OTHER)
         record = self.y2.read_record()
         self.assertNotIn(PATH, record)
@@ -156,8 +165,11 @@ class ExactPathTest(CardTest):
     def test_a_replaced_file_at_the_recorded_path_is_left_alone_and_forgotten(self):
         self.put(PATH, OTHER, {PATH: entry()})
         self.offer(song(source_sig="s2"))
-        self.assertEqual(self.offered_for_removal("1"), [])
-        self.sync("1")
+        self.remove(*self.offered_for_removal("1"), ids={"1"}, leaving=[PATH])
+        self.assertEqual(self.read(PATH), OTHER)
+        self.assertNotIn(PATH, self.y2.read_record())
+        self.put(PATH, OTHER, {PATH: entry()})
+        self.sync("1", leaving=[PATH])
         self.assertEqual(self.read(PATH), OTHER)
         self.assertNotIn(PATH, self.y2.read_record())
 
@@ -166,15 +178,14 @@ class ExactPathTest(CardTest):
         self.offer(song(source_sig="s2"))
         uploads = main.plan(["1"], self.y2)
         self.put(PATH, OTHER)
-        state = self.send(*uploads)
-        self.assertEqual([f["error"] for f in state["failures"]],
-                         [f"{PATH} is not a file y2bridge sent, so it was left alone"])
+        self.assert_reported(self.send(*uploads), [PATH])
         self.assertEqual(self.read(PATH), OTHER)
+        self.assertEqual(self.read(f"{FOLDER}/01 T (1).mp3"), SENT)
 
     def test_an_old_copy_that_is_no_longer_the_apps_is_not_deleted(self):
         old = f"{FOLDER}/old.mp3"
         self.put(old, OTHER, {old: entry(source="old")})
-        self.assertEqual(self.send(Upload(song(), PATH, [old]))["failures"], [])
+        self.assert_reported(self.send(Upload(song(), PATH, [old])), [old])
         self.assertEqual(self.read(old), OTHER)
         self.assertNotIn(old, self.y2.read_record())
 
@@ -304,6 +315,79 @@ class CoverTest(CardTest):
                 self.y2.delete_file(PATH)
 
 
+class ReplacedCoverTest(CardTest):
+    """Another picture of the same length was put where the app's cover was, under the same name."""
+    cover = f"{FOLDER}/cover.jpg"
+    picture = b"y" * len(JPEG)
+
+    def setUp(self):
+        super().setUp()
+        self.put(PATH, SENT, {PATH: entry(), self.cover: entry(JPEG, "a1", kind="cover")})
+        self.put(self.cover, self.picture)
+
+    def assert_left_in_place(self):
+        self.assertEqual(self.read(self.cover), self.picture)
+        self.assertNotIn(self.cover, self.y2.read_record())
+
+    def test_a_send_does_not_write_over_it(self):
+        self.assert_reported(self.send(Upload(song(), PATH, [])), [self.cover])
+        self.assert_left_in_place()
+
+    def test_removing_the_last_song_does_not_delete_it(self):
+        self.remove(PATH, ids={"1"}, leaving=[self.cover])
+        self.assertNotIn(PATH, self.y2.files(RECORD_DIR))
+        self.assert_left_in_place()
+
+
+class BulkRemovalTest(CardTest):
+    def test_the_preview_reads_nothing_and_the_job_reads_each_file_once(self):
+        paths = [f"{FOLDER}/{n:03} T.mp3" for n in range(100)]
+        ids = [str(n) for n in range(100)]
+        for path in paths:
+            self.put(path, SENT)
+        self.put(paths[7], OTHER, {path: entry(song_id=i) for path, i in zip(paths, ids)})
+        self.offer(*(song(i) for i in ids))
+        self.assertEqual(self.offered_for_removal(*ids), paths)
+        self.assertNotIn("GET /api/file", self.fake.requests)
+        self.remove(*paths, ids=set(ids), leaving=[paths[7]])
+        self.assertEqual(self.fake.file_reads, [(path, 65_536) for path in paths])
+        self.assertEqual(self.y2.files(RECORD_DIR), {paths[7], "SD Card/y2bridge-record.json"})
+        self.assertEqual(self.y2.read_record(), {})
+
+    def test_a_file_recorded_for_another_song_is_not_deleted(self):
+        self.put(PATH, SENT, {PATH: entry(song_id="2")})
+        self.remove(PATH, ids={"1"}, leaving=[PATH])
+        self.assertEqual(self.read(PATH), SENT)
+        self.assertEqual(self.y2.read_record(), {PATH: entry(song_id="2")})
+
+    def test_the_card_page_removes_a_file_whatever_it_holds(self):
+        self.put(PATH, OTHER, {PATH: entry()})
+        self.remove(PATH)
+        self.assertNotIn(PATH, self.y2.files(RECORD_DIR))
+
+
+class SendPreviewTest(CardTest):
+    def test_a_preview_reads_no_file_contents(self):
+        self.put(PATH, OTHER, {PATH: entry(), HAND.replace("01", "02"): entry(song_id="2")})
+        self.put(HAND.replace("01", "02"), OTHER)
+        self.offer(song("1", source_sig="s2"), song("2", source_sig="s2"))
+        with mock.patch.object(self.y2, "read_start", wraps=self.y2.read_start) as read_start:
+            main.plan(["1", "2"], self.y2)
+        self.assertEqual([count for _, _, count in (c.args for c in read_start.call_args_list)], [0])
+
+
+class RemovalAnswerTest(CardTest):
+    def answer(self, *ids):
+        return main.remove_preview(main.Ids(ids=list(ids)), self.y2)
+
+    def test_says_when_every_song_is_there_only_under_another_spelling(self):
+        self.put(HAND, SENT, {PATH: legacy()})
+        self.offer(song("1"), song("2"))
+        self.assertEqual(self.answer("1"), {"paths": [], "other_spelling": True})
+        self.assertEqual(self.answer("1", "2"), {"paths": [], "other_spelling": False})
+        self.assertEqual(self.answer("2"), {"paths": [], "other_spelling": False})
+
+
 class DifferentlySpelledFolderTest(CardTest):
     def test_removal_forgets_the_entry_recorded_under_another_spelling(self):
         self.put(HAND, SENT, {PATH: entry()})
@@ -343,11 +427,24 @@ class ReplacedSourceTest(CardTest):
     def test_taking_over_never_writes_over_a_hand_copy(self):
         self.put(PATH, OTHER, {PATH: entry(song_id="7")})
         self.offer(song("9", cover_id=None))
-        uploads = main.plan(["9"], self.y2)
-        self.assertEqual([(u.path, u.takes_over) for u in uploads], [(f"{FOLDER}/01 T (9).mp3", None)])
-        self.assertEqual(self.send(*uploads)["failures"], [])
+        self.sync("9", leaving=[PATH])
         self.assertEqual(self.read(PATH), OTHER)
-        self.assertEqual({p: e["id"] for p, e in self.y2.read_record().items()}, {uploads[0].path: "9"})
+        self.assertEqual({p: e["id"] for p, e in self.y2.read_record().items()}, {f"{FOLDER}/01 T (9).mp3": "9"})
+
+    def test_a_matched_file_and_one_without_a_fingerprint_are_not_taken_over(self):
+        beside = f"{FOLDER}/01 T (9).mp3"
+        for name, item in (("matched", legacy("7", matched=True)),
+                           ("matched with a fingerprint", entry(song_id="7", matched=True)),
+                           ("without a fingerprint", legacy("7"))):
+            with self.subTest(name):
+                self.put(PATH, OTHER, {PATH: item})
+                self.offer(song("9", cover_id=None))
+                uploads = main.plan(["9"], self.y2)
+                self.assertEqual([(u.path, u.takes_over) for u in uploads], [(beside, None)])
+                self.assert_reported(self.send(*uploads), [])
+                self.assertEqual(self.read(PATH), OTHER)
+                self.assertEqual(self.read(beside), SENT)
+                self.y2.delete_file(beside)
 
     def test_a_missing_old_copy_needs_no_suffix(self):
         self.y2.write_record({PATH: entry(song_id="7")})

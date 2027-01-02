@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from app import library
@@ -53,12 +54,27 @@ class PathTest(unittest.TestCase):
         self.assertTrue(path.endswith("01 Title.mp3"))
 
 
+class PlanTimeTest(unittest.TestCase):
+    def test_planning_many_songs_for_a_full_card_is_quick(self):
+        record = {f"SD Card/Music/Old/{n}.mp3": {"kind": "song", "id": f"old{n}", "source": "s1", "head": "x"}
+                  for n in range(14_000)}
+        songs = [make_song(id=f"new{n}") for n in range(500)]
+        targets = {song.id: f"SD Card/Music/New/{song.id}.mp3" for song in songs}
+        files, known = set(record), {song.id for song in songs} | {e["id"] for e in record.values()}
+        start = time.perf_counter()
+        uploads = library.plan_uploads(songs, targets, library.on_card_paths(record, files, proven), files, known)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(len(uploads), 500)
+        # Far above what an index takes, and far below a scan of the card for every song.
+        self.assertLess(elapsed, 1.0)
+
+
 class PlanTest(unittest.TestCase):
     target = "SD Card/Music/Artist/Album/01 Title.mp3"
 
     def plan(self, record, files, **changes):
         song = make_song(**changes)
-        return library.plan_uploads([song], {song.id: self.target}, record, files, proven, {song.id})
+        return library.plan_uploads([song], {song.id: self.target}, record, files, {song.id})
 
     def entry(self, **changes):
         return {"kind": "song", "id": "1", "source": "s1", **changes}

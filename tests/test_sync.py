@@ -10,7 +10,7 @@ from app import tags
 from app.damaged import DamagedFiles
 from app.fixes import FixedCovers
 from app.library import Upload, fingerprint, on_card_spelling, plan_uploads, target_paths
-from app.sync import Busy, Job, card_check, run_removal, run_sync
+from app.sync import Busy, Job, run_removal, run_sync
 from app.y2 import RECORD_DIR, RECORD_PATH, Y2Client, Y2Error, Y2Full
 from tests.helpers import JPEG, MP3_FRAME, FakeY2, make_song, write_mp3
 
@@ -193,7 +193,7 @@ class SyncTest(PlayerTest):
         record = {old: {"kind": "song", "id": upload.song.id, "source": "old"}}
         self.y2.write_record(record)
         planned = plan_uploads([upload.song], {upload.song.id: upload.path}, record, self.y2.files(RECORD_DIR),
-                               card_check(self.y2), {upload.song.id})
+                               {upload.song.id})
         state = self.send(*planned)
         self.assertEqual(state["failures"], [])
         self.assertIn(old, self.y2.files(RECORD_DIR))
@@ -269,7 +269,7 @@ class FolderFailureTest(PlayerTest):
     def send_songs(self, *songs):
         files, folders = self.y2.walk(RECORD_DIR)
         targets = on_card_spelling(target_paths(list(songs)), folders)
-        return self.send(*plan_uploads(list(songs), targets, self.y2.read_record(), files, card_check(self.y2),
+        return self.send(*plan_uploads(list(songs), targets, self.y2.read_record(), files,
                                        {song.id for song in songs}))
 
     def put_folder(self, path):
@@ -410,7 +410,7 @@ class FolderFailureTest(PlayerTest):
         song = self.lowborn()
         record = {old: {"kind": "song", "id": song.id, "source": "earlier"}}
         target = "SD Card/music/Anberlin/Lowborn/01 Song 1.mp3"
-        uploads = plan_uploads([song], {song.id: target}, record, {old}, lambda *entry: True, {song.id})
+        uploads = plan_uploads([song], {song.id: target}, record, {old}, {song.id})
         self.assertEqual(uploads[0].replaces, [old])
 
 
