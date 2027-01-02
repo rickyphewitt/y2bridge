@@ -208,6 +208,7 @@ def get_library(x_y2_url: str = Header("")):
         device_error = error.detail
     except Y2Error as error:
         device_error = str(error)
+    record = library.on_card_paths(record, files)
     on_device = library.sent_songs(record, files)
     damaged = damaged_files.current(known)
     listed = [{
@@ -254,7 +255,7 @@ def match(body: Links, y2: Y2Client = Depends(player)):
     chosen = {s.id: s for s in pick([link.id for link in body.links])}
     y2.check()
     files = y2.files(RECORD_DIR)
-    record = y2.read_record()
+    record = library.on_card_paths(y2.read_record(), files)
     for link in body.links:
         if link.path not in files or not library.is_audio(link.path):
             raise HTTPException(400, f"Not a music file on the player: {link.path}")
@@ -283,8 +284,10 @@ def plan(ids: list[str], y2: Y2Client) -> list[library.Upload]:
     songs(reload=True)
     selected = pick(ids)
     y2.check()
-    targets = library.target_paths(list(songs().values()))
-    return library.plan_uploads(selected, targets, y2.read_record(), y2.files(RECORD_DIR))
+    record = y2.read_record()
+    files, folders = y2.walk(RECORD_DIR)
+    targets = library.on_card_spelling(library.target_paths(list(songs().values())), folders)
+    return library.plan_uploads(selected, targets, record, files)
 
 
 @app.post("/api/sync/preview")

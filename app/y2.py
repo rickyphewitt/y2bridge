@@ -7,7 +7,7 @@ import socket
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from .library import MUSIC_ROOT
+from .library import MUSIC_ROOT, in_music
 
 RECORD_DIR = "SD Card"
 RECORD_NAME = "y2bridge-record.json"
@@ -27,6 +27,43 @@ class Y2Error(Exception):
 
 class Y2Full(Y2Error):
     """The SD card has no room, so further uploads would fail too."""
+
+
+class WriteRefused(Y2Error):
+    """The player could not put the file `path` on the card. `reply` is what it said."""
+
+    def __init__(self, message: str, path: str, reply: str):
+        super().__init__(message)
+        self.path = path
+        self.reply = reply
+        self.create_failure = ""  # Why the folders above `path` could not be made beforehand, if they were tried.
+
+
+class FolderNotCreated(WriteRefused):
+    """The folder for the file could not be made."""
+
+
+class FileNotWritten(WriteRefused):
+    """The file could not be put in place."""
+
+
+class ParentsNotCreated(FileNotWritten):
+    """The file could not be put in place because the folders above it could not be made."""
+
+
+class PathBlocked(Y2Error):
+    """A file has the name of a folder that is needed."""
+
+    def __init__(self, path: str, name: str):
+        super().__init__(f"A file named {name} is in the way of the folder {path}")
+
+
+# The player's own words for the uploads it refuses.
+WRITE_REFUSALS = {
+    "Could not create the folder": FolderNotCreated,
+    "Could not replace file": FileNotWritten,
+    "Could not create parent directories": ParentsNotCreated,
+}
 
 
 def player_url(text: str) -> str:
@@ -73,12 +110,18 @@ class Y2Client:
         finally:
             connection.close()
 
-    def _checked(self, method: str, path: str, body=None, length: int = 0) -> bytes:
+    def _checked(self, method: str, path: str, body=None, length: int = 0, writing: str = "") -> bytes:
+        """The reply to a request that must succeed. `writing` is the card path of an upload."""
         status, data = self._request(method, path, body, length)
         if status != 200:
             if b"ENOSPC" in data:
                 raise Y2Full("The SD card on the Y2 is full. Remove some files, then retry.")
-            raise Y2Error(f"The Y2 refused the request ({status}): {data[:200].decode(errors='replace')}")
+            text = data[:200].decode(errors="replace")
+            message = f"The Y2 refused the request ({status}): {text}"
+            reply = text.removeprefix("Bad Request: ")
+            if writing and reply in WRITE_REFUSALS:
+                raise WRITE_REFUSALS[reply](message, writing, reply)
+            raise Y2Error(message)
         return data
 
     def list(self, folder: str) -> list[dict]:
@@ -89,7 +132,12 @@ class Y2Client:
 
     def files(self, folder: str = MUSIC_ROOT) -> set[str]:
         """Every file below `folder`."""
+        return self.walk(folder)[0]
+
+    def walk(self, folder: str = MUSIC_ROOT) -> tuple[set[str], set[str]]:
+        """Every file and every folder below `folder`, read in one pass."""
         found: set[str] = set()
+        folders: set[str] = set()
         pending = [folder]
         while pending:
             current = pending.pop()
@@ -97,9 +145,10 @@ class Y2Client:
                 path = f"{current}/{entry['name']}"
                 if entry["isDir"]:
                     pending.append(path)
+                    folders.add(path)
                 else:
                     found.add(path)
-        return found
+        return found, folders
 
     def size(self, path: str) -> int:
         """A file's length. The player has no call for this, so ask for the file and read only the headers."""
@@ -139,10 +188,14 @@ class Y2Client:
         folder, name = path.rsplit("/", 1)
         url = f"/api/upload?dir={quote(folder, safe='')}&name={quote(name, safe='')}"
         if isinstance(source, bytes):
-            self._checked("POST", url, source, len(source))
+            self._checked("POST", url, source, len(source), writing=path)
         else:
             with source.open("rb") as stream:
-                self._checked("POST", url, stream, source.stat().st_size)
+                self._checked("POST", url, stream, source.stat().st_size, writing=path)
+
+    def create_folder(self, parent: str, name: str) -> None:
+        """Makes one folder. The player also accepts a folder that is already there."""
+        self._checked("POST", f"/api/create?dir={quote(parent, safe='')}&name={quote(name, safe='')}")
 
     def delete_file(self, path: str) -> None:
         self._checked("POST", f"/api/delete?path={quote(path, safe='')}")
@@ -151,7 +204,7 @@ class Y2Client:
         """Removes the folders above a deleted file that are now empty."""
         folder = path.rsplit("/", 1)[0]
         # The player deletes folders recursively, so each one is listed right before its removal.
-        while folder.startswith(MUSIC_ROOT + "/") and not self.list(folder):
+        while in_music(folder) and not self.list(folder):
             self.delete_file(folder)
             folder = folder.rsplit("/", 1)[0]
 

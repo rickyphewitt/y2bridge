@@ -83,6 +83,11 @@ class FakeY2:
         self.requests: list[str] = []
         self.full = False
         self.list_response = None
+        self.case_insensitive = False  # Names match ignoring case, as on a FAT card.
+        self.mkdirs_fails = False  # An upload cannot make a folder that is not there yet.
+        self.replace_fails = None  # The one path whose upload cannot be put in place.
+        self.replace_reply = "Could not replace file"  # What is said about that upload.
+        self.create_route = False
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -110,14 +115,27 @@ class FakeY2:
                 if route in ("GET /api/download", "GET /api/file"):
                     target = fake.path(query["path"])
                     return self.reply(200, target.read_bytes()) if target.is_file() else self.reply(404)
+                if route == "POST /api/create" and fake.create_route:
+                    folder = fake.path(f"{query['dir']}/{query['name']}")
+                    if folder.is_file():
+                        return self.reply(400, b"Bad Request: Could not create the folder")
+                    folder.mkdir(parents=True, exist_ok=True)
+                    return self.reply(200)
                 if route == "POST /api/upload":
+                    if fake.mkdirs_fails and not fake.path(query["dir"]).is_dir():
+                        # Like the player: answer at once, leave the body unread and hang up.
+                        self.close_connection = True
+                        return self.reply(400, b"Bad Request: Could not create the folder")
+                    if fake.replace_fails == f"{query['dir']}/{query['name']}":
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                        return self.reply(400, f"Bad Request: {fake.replace_reply}".encode())
                     if fake.full:
                         # Like the player: answer at once, leave the body unread and hang up.
                         self.close_connection = True
                         return self.reply(400, b"Bad Request: write failed: ENOSPC (No space left on device)")
                     folder = fake.path(query["dir"])
                     folder.mkdir(parents=True, exist_ok=True)
-                    (folder / query["name"]).write_bytes(self.rfile.read(int(self.headers["Content-Length"])))
+                    fake.path(f"{query['dir']}/{query['name']}").write_bytes(self.rfile.read(int(self.headers["Content-Length"])))
                     return self.reply(200)
                 if route == "POST /api/delete":
                     target = fake.path(query["path"])
@@ -132,7 +150,14 @@ class FakeY2:
         self.url = f"http://127.0.0.1:{self._server.server_port}"
 
     def path(self, web_path: str) -> Path:
-        return self.root / web_path.removeprefix("SD Card").lstrip("/")
+        relative = web_path.removeprefix("SD Card").lstrip("/")
+        if not self.case_insensitive:
+            return self.root / relative
+        found = self.root
+        for name in Path(relative).parts:
+            entries = found.iterdir() if found.is_dir() else []
+            found = next((e for e in entries if e.name.casefold() == name.casefold()), found / name)
+        return found
 
     def files(self) -> list[str]:
         return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())

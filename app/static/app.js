@@ -510,6 +510,22 @@ function showFailures(state) {
   $("#errors").hidden = !failures.length;
 }
 
+// What the LCD says when a job ends. It acts on each failure's `kind`; the error text is only for reading.
+function jobSummary(state) {
+  const first = (...kinds) => state.failures.find((f) => kinds.includes(f.kind));
+  const full = first("card_full");
+  // A refused write comes with what to do about it, so it is shown in full and before anything else.
+  const refused = first("folder_not_created", "file_not_written");
+  if (full) {
+    return `Stopped after ${state.done} of ${state.total}. ${full.error}` + (refused ? ` ${refused.error}` : "");
+  }
+  const damaged = state.failures.filter((f) => f.kind === "source_damaged").length;
+  return (refused ? `${refused.error}. ` : "")
+    + `Finished ${state.done} of ${state.total}. ${state.failures.length ? `${state.failures.length} failed.` : "No failures."} `
+    + (damaged ? `${damaged} damaged, see Damaged files. ` : "")
+    + "Turn the Web Server off on the Y2 to refresh its library.";
+}
+
 async function watch() {
   $("#failed").hidden = true;
   setBusy(true);
@@ -525,13 +541,7 @@ async function watch() {
   }
   await load();
   showFailures(state);
-  const full = state.failures.find((f) => f.error.includes("is full"));
-  const damaged = state.failures.filter((f) => f.damaged).length;
-  const summary = full ? `Stopped after ${state.done} of ${state.total}. ${full.error}`
-    : `Finished ${state.done} of ${state.total}. ${state.failures.length ? `${state.failures.length} failed.` : "No failures."} `
-      + (damaged ? `${damaged} damaged, see Damaged files. ` : "")
-      + "Turn the Web Server off on the Y2 to refresh its library.";
-  say(summary, state.failures.length ? "warning" : "info");
+  say(jobSummary(state), state.failures.length ? "warning" : "info");
 }
 
 async function startSync(ids) {
@@ -548,6 +558,7 @@ async function send() {
   if (!plan.add.length) { say("All of this is already on the Y2"); return; }
   say("");
   dialog("Send to Y2",
+    el("p", { textContent: "Stop playback on the Y2 before you start: it cannot write to folders of the artist it is playing." }),
     el("p", { textContent: `${plan.add.length} files, about ${(plan.bytes / 1e6).toFixed(1)} MB. `
       + `${plan.add.filter((f) => f.transcode).length} will be made smaller.` }),
     el("ul", {}, ...plan.add.map((f) => el("li", {},

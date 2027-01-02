@@ -64,7 +64,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 }
 .lcd p { margin: 0; overflow-wrap: anywhere; }
 .lcd #message { font-weight: 600; max-height: 3.9em; overflow: auto; }
-.lcd #message.warning, .lcd #message.error { color: #713d00; }
+.lcd #message.warning, .lcd #message.error { max-height: 9.1em; color: #713d00; }
 #failed { display: flex; gap: 6px; justify-content: center; }
 .lcd #space:empty { display: none; }
 .bar { height: 9px; border: 1px solid #5f6650; border-radius: 5px; overflow: hidden; background: #f4f6e6; }

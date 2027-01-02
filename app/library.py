@@ -1,5 +1,6 @@
 """Pure rules: the music model, device paths, transcoding, missing information and sync plans."""
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 MUSIC_ROOT = "SD Card/Music"
@@ -101,8 +102,67 @@ def target_paths(songs: list[Song]) -> dict[str, str]:
     return paths
 
 
+def folders_above(path: str) -> list[str]:
+    """Every folder that holds `path`, from just below the storage down to its parent."""
+    parts = path.split("/")
+    return ["/".join(parts[:end]) for end in range(2, len(parts))]
+
+
+def on_card_spelling(targets: dict[str, str], folders: set[str]) -> dict[str, str]:
+    """Target paths that use the card's spelling for folders it already has, and one spelling for new ones.
+
+    The card ignores case, so writing `Artist` where it holds `artist` means the same folder, and the player
+    can fail to create a folder below the other spelling.
+    """
+    existing = {folder.casefold(): folder for folder in folders}
+    spelled_paths = {}
+    for song_id, path in targets.items():
+        storage, *segments, name = path.split("/")
+        spelled = storage
+        for segment in segments:
+            wanted = f"{spelled}/{segment}"
+            spelled = wanted if wanted in folders else existing.setdefault(wanted.casefold(), wanted)
+        spelled_paths[song_id] = f"{spelled}/{name}"
+    return spelled_paths
+
+
+def blocking_file(path: str, files: set[str]) -> tuple[str, str] | None:
+    """The first folder `path` needs that a file is in the way of, ignoring case, and that file's name."""
+    existing = {file.casefold(): file for file in files}
+    for folder in folders_above(path):
+        found = existing.get(folder.casefold())
+        if found:
+            return folder, found.rsplit("/", 1)[1]
+    return None
+
+
+def in_music(path: str) -> bool:
+    """Whether a path is below the music folder, whose name the card may spell in another case."""
+    return path.casefold().startswith(f"{MUSIC_ROOT}/".casefold())
+
+
+def on_card_paths(record: dict, files: set[str]) -> dict:
+    """The record with each path spelled as the card lists it, its entry unchanged.
+
+    The card ignores case, so a recorded path that differs from a listed file only in case names that file.
+    A path the card does not list in any spelling stays as it is, and so does one whose file already has an
+    entry of its own.
+    """
+    # Not casefold(): it also equates names such as "ß" and "ss", which the card keeps apart.
+    unrecorded = {path.lower(): path for path in files if path not in record}
+    spelled = {}
+    for path, entry in record.items():
+        spelled[path if path in files else unrecorded.pop(path.lower(), path)] = entry
+    return spelled
+
+
+def recorded_spelling(path: str, recorded: Iterable[str], files: set[str]) -> str:
+    """The spelling of `path` to write to: that of a recorded file on the card it names, else its own."""
+    return next((old for old in recorded if old in files and old.lower() == path.lower()), path)
+
+
 def _safe_replacement(path: str, entry: dict) -> bool:
-    return (entry.get("kind") == "song" and path.startswith(MUSIC_ROOT + "/")
+    return (entry.get("kind") == "song" and in_music(path)
             and all(segment not in (".", "..") for segment in path.split("/")))
 
 
@@ -112,6 +172,7 @@ def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, fi
     `record` maps device path to its entry and `files` holds every file now on the device. A file on the
     device that this app did not send is never overwritten.
     """
+    record = on_card_paths(record, files)
     by_id: dict[str, list[str]] = {}
     for path, entry in record.items():
         if isinstance(entry, dict) and entry.get("kind") == "song" and isinstance(entry.get("id"), str):
@@ -123,7 +184,8 @@ def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, fi
         sent = by_id.get(song.id, [])
         if any(p in files and record[p].get("source") == song.source_sig for p in sent):
             continue
-        target = targets[song.id]
+        # Writing under another spelling of a file sent before would give that one file two entries.
+        target = recorded_spelling(targets[song.id], sent, files)
         key = target.casefold()
         if key in foreign or ours.get(key, song.id) != song.id:
             target = _with_id(target, song.id)
@@ -134,9 +196,9 @@ def plan_uploads(selected: list[Song], targets: dict[str, str], record: dict, fi
 
 
 def sent_songs(record: dict, files: set[str]) -> dict[str, list[str]]:
-    """Song id to the recorded paths that still exist on the device."""
+    """Song id to the recorded paths that still exist on the device, spelled as the card lists them."""
     found: dict[str, list[str]] = {}
-    for path, entry in record.items():
+    for path, entry in on_card_paths(record, files).items():
         if entry.get("kind") == "song" and path in files:
             found.setdefault(entry["id"], []).append(path)
     return found
@@ -185,6 +247,7 @@ def card_files(record: dict, files: set[str], songs: list[Song]) -> list[dict]:
     rest. Only "other" audio files carry a guess.
     """
     known = {s.id for s in songs}
+    record = on_card_paths(record, files)
     listed = []
     for path in sorted(files):
         entry = record.get(path, {})

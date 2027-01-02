@@ -11,8 +11,10 @@ from . import mp3, tags
 from .damaged import DamagedFiles
 from .emby import EmbyClient
 from .fixes import FixedCovers
-from .library import MAX_FILE_BYTES, Song, Upload, needs_transcode
-from .y2 import RECORD_DIR, RECORD_PATHS, Y2Client, Y2Full
+from .library import (MAX_FILE_BYTES, Song, Upload, blocking_file, folders_above, needs_transcode, on_card_paths,
+                      recorded_spelling)
+from .y2 import (RECORD_DIR, RECORD_PATHS, FileNotWritten, FolderNotCreated, ParentsNotCreated, PathBlocked,
+                 WriteRefused, Y2Client, Y2Error, Y2Full)
 
 log = logging.getLogger("y2bridge")
 
@@ -39,7 +41,7 @@ class Job:
                 work(self.state)
             except Exception as error:
                 log.exception("Job stopped")
-                self.state["failures"].append({"item": self.state["current"], "error": str(error)})
+                self.state["failures"].append(_failure(self.state["current"], error))
             finally:
                 self.state["running"] = False
                 self.state["current"] = ""
@@ -53,6 +55,36 @@ class SourceDamaged(Exception):
     def __init__(self, plays: float, expected: float):
         super().__init__(f"The source file is damaged: only {plays:.0f}s of {expected:.0f}s play. Rip it again.")
         self.plays = plays
+
+
+# What the page acts on. Any other error is of kind "failed"; a song left out of the job is "skipped".
+FAILURE_KINDS = (
+    (Y2Full, "card_full"),
+    (FolderNotCreated, "folder_not_created"),
+    (FileNotWritten, "file_not_written"),
+    (PathBlocked, "path_blocked"),
+    (SourceDamaged, "source_damaged"),
+)
+
+
+def _write_failure(error: WriteRefused, upload: Upload | None) -> str:
+    """What to tell the user. The player refuses writes to folders of the artist it is playing.
+
+    Only a refused song gets the advice to stop playback, not a cover or the record.
+    """
+    if upload is None or error.path != upload.path:
+        return f"The Y2 could not write {error.path}. Y2 said: {error.reply}"
+    failed = (f"create the folder {error.path.rsplit('/', 1)[0]}" if isinstance(error, FolderNotCreated)
+              else f"write {error.path}")
+    return (f"The Y2 could not {failed}. If the Y2 is playing music by {upload.song.album_artist}, stop playback, "
+            f"then press Retry failed. Y2 said: {error.reply}")
+
+
+def _failure(item: str, error: Exception, upload: Upload | None = None) -> dict:
+    """One entry of a job's failures. `upload` is the song being sent, if there is one."""
+    kind = next((name for type_, name in FAILURE_KINDS if isinstance(error, type_)), "failed")
+    message = _write_failure(error, upload) if isinstance(error, WriteRefused) else str(error)
+    return {"item": item, "error": message, "kind": kind}
 
 
 def _transcode(song: Song, file: Path, emby: EmbyClient) -> None:
@@ -98,7 +130,45 @@ def _prepare(song: Song, file: Path, emby: EmbyClient, covers: FixedCovers) -> N
         log.warning("Sending %s as it is, its tags cannot be written: %s", song.path, error)
 
 
-def _send(upload: Upload, emby: EmbyClient, y2: Y2Client, covers: FixedCovers, workdir: Path) -> int:
+def _make_folders(path: str, y2: Y2Client, folders: set[str]) -> str:
+    """Creates the missing folders above `path` one at a time. `folders` are those already on the card.
+
+    Returns what went wrong, or an empty string.
+    """
+    for folder in folders_above(path):
+        if folder in folders:
+            continue
+        try:
+            y2.create_folder(*folder.rsplit("/", 1))
+        except Y2Error as error:
+            return f"Creating {folder} failed: {str(error).rstrip('.')}."  # Nothing below it can be made.
+    return ""
+
+
+def _upload(path: str, file: Path, y2: Y2Client, folders: set[str]) -> None:
+    """Uploads a file, making its folders first and trying once more if the player could not."""
+    try:
+        y2.upload(path, file)
+    except (FolderNotCreated, ParentsNotCreated):
+        create_failure = _make_folders(path, y2, folders)
+        try:
+            y2.upload(path, file)
+        except WriteRefused as error:
+            error.create_failure = create_failure
+            raise
+
+
+def _names_like(folder: str, y2: Y2Client) -> list[str]:
+    """The names beside `folder` that the card would treat as the same name."""
+    parent, name = folder.rsplit("/", 1)
+    try:
+        return [entry["name"] for entry in y2.list(parent) if entry["name"].casefold() == name.casefold()]
+    except Y2Error:
+        return []
+
+
+def _send(upload: Upload, emby: EmbyClient, y2: Y2Client, covers: FixedCovers, workdir: Path,
+          folders: set[str]) -> int:
     """Puts one song on the player and returns the number of bytes sent."""
     file = workdir / "song"
     try:
@@ -106,7 +176,7 @@ def _send(upload: Upload, emby: EmbyClient, y2: Y2Client, covers: FixedCovers, w
         size = file.stat().st_size
         if size > MAX_FILE_BYTES:
             raise ValueError("The file is larger than the player accepts")
-        y2.upload(upload.path, file)
+        _upload(upload.path, file, y2, folders)
         return size
     finally:
         file.unlink(missing_ok=True)
@@ -117,14 +187,25 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
     # Songs leave this list once recorded, so whatever remains can be retried, also if the job stops early.
     state["unsent"] = [upload.song.id for upload in uploads]
     record = y2.read_record()
-    files = y2.files(RECORD_DIR)
+    files, folders = y2.walk(RECORD_DIR)
+    record = on_card_paths(record, files)
     covered: set[str] = set()
+    uncreated: set[str] = set()  # Folders the player could not create during this job.
     with tempfile.TemporaryDirectory() as workdir:
         for upload in uploads:
             song = upload.song
             state["current"] = f"{song.album_artist} - {song.title}"
+            folder = upload.path.rsplit("/", 1)[0]
+            if folder in uncreated:
+                state["failures"].append(
+                    {"item": state["current"], "error": f"Skipped: could not create {folder}", "kind": "skipped"})
+                state["done"] += 1
+                continue
             try:
-                size = _send(upload, emby, y2, fixed, Path(workdir))
+                blocked = blocking_file(upload.path, files)
+                if blocked:
+                    raise PathBlocked(*blocked)
+                size = _send(upload, emby, y2, fixed, Path(workdir), folders)
                 record[upload.path] = {
                     "kind": "song", "id": song.id, "size": size,
                     "format": upload.path.rsplit(".", 1)[-1], "sent": int(time.time()),
@@ -136,28 +217,38 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
                 damaged.remove(song.id)
                 for old in upload.replaces:
                     _delete(old, record, files, y2)
-                folder = upload.path.rsplit("/", 1)[0]
                 if folder not in covered:
                     _send_folder_cover(folder, song, record, files, emby, y2)
                     covered.add(folder)
             except Y2Full as error:
                 log.warning("Stopped at %s: %s", song.path, error)
-                state["failures"].append({"item": state["current"], "error": str(error)})
+                state["failures"].append(_failure(state["current"], error))
                 break
             except SourceDamaged as error:
                 log.warning("Damaged file %s: %s", song.path, error)
                 damaged.add(song, error.plays)
-                state["failures"].append({"item": state["current"], "error": str(error), "damaged": True})
+                state["failures"].append(_failure(state["current"], error))
                 state["unsent"].remove(song.id)  # Sending it again cannot work.
+            except FolderNotCreated as error:
+                refused = error.path.rsplit("/", 1)[0]
+                log.warning("Could not create the folder %s. The Y2 said: %s. %sNames like it beside it: %s",
+                            refused, error.reply, f"{error.create_failure} " if error.create_failure else "",
+                            _names_like(refused, y2))
+                uncreated.add(refused)
+                state["failures"].append(_failure(state["current"], error, upload))
+            except WriteRefused as error:
+                log.warning("Could not send %s: %s%s", song.path, error,
+                            f". {error.create_failure}" if error.create_failure else "")
+                state["failures"].append(_failure(state["current"], error, upload))
             except Exception as error:
                 log.warning("Could not send %s: %s", song.path, error)
-                state["failures"].append({"item": state["current"], "error": str(error)})
+                state["failures"].append(_failure(state["current"], error))
             state["done"] += 1
 
 
 def _send_folder_cover(folder: str, song: Song, record: dict, files: set[str],
                        emby: EmbyClient, y2: Y2Client) -> None:
-    path = f"{folder}/cover.jpg"
+    path = recorded_spelling(f"{folder}/cover.jpg", record, files)
     if path in files and path not in record:
         return  # Someone else's picture.
     cover = _cover(song, emby)
@@ -186,13 +277,13 @@ def _delete(path: str, record: dict, files: set[str], y2: Y2Client) -> None:
 
 
 def run_removal(state: dict, paths: list[str], y2: Y2Client) -> None:
-    record = y2.read_record()
     files = y2.files(RECORD_DIR)
+    record = on_card_paths(y2.read_record(), files)
     for path in paths:
         state["current"] = path
         try:
             _delete(path, record, files, y2)
         except Exception as error:
             log.warning("Could not remove %s: %s", path, error)
-            state["failures"].append({"item": path, "error": str(error)})
+            state["failures"].append(_failure(path, error))
         state["done"] += 1
