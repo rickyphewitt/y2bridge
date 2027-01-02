@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from app.library import Upload, fingerprint, matches_card
+from app.library import Claim, Upload, fingerprint, matches_card
 from app.sync import run_removal, run_sync
 from app.y2 import RECORD_DIR
 from tests.helpers import JPEG, MP3_FRAME, make_song
@@ -93,14 +93,15 @@ class FingerprintTest(unittest.TestCase):
                 self.assertEqual(fingerprint(io.BytesIO(data)), {
                     "head": hashlib.sha256(data[:65_536]).hexdigest(), "sha256": hashlib.sha256(data).hexdigest()})
 
-    def test_without_a_fingerprint_only_the_exact_name_and_length_count(self):
+    def test_without_a_fingerprint_only_the_exact_name_and_length_may_be_written(self):
         def read_start(path, size, count):
             self.assertEqual(count, 0)
             return b"" if size == len(SENT) else None
 
-        self.assertTrue(matches_card(legacy(), PATH, PATH, read_start))
-        self.assertFalse(matches_card(legacy(), PATH, HAND, read_start))
-        self.assertFalse(matches_card(legacy(size=1), PATH, PATH, read_start))
+        self.assertIs(matches_card(legacy(), PATH, PATH, read_start), Claim.OURS)
+        self.assertIs(matches_card(legacy(), PATH, HAND, read_start), Claim.HELD)
+        self.assertIs(matches_card(legacy(size=1), PATH, PATH, read_start), Claim.FOREIGN)
+        self.assertIs(matches_card(legacy(size=1), PATH, HAND, read_start), Claim.FOREIGN)
 
 
 class SentRecordTest(CardTest):
@@ -177,12 +178,6 @@ class ExactPathTest(CardTest):
         self.assertEqual(self.read(old), OTHER)
         self.assertNotIn(old, self.y2.read_record())
 
-    def test_without_a_fingerprint_another_spelling_is_somebody_elses_file(self):
-        self.put(HAND, SENT, {PATH: legacy()})
-        self.offer(song())
-        self.assertEqual(self.shown(), {"1": ("off", False)})
-        self.assertEqual(main.card(self.y2)["files"][0]["state"], "other")
-
     def test_each_check_is_logged_with_its_path_and_result(self):
         self.put(HAND, SENT, {PATH: entry()})
         self.offer(song())
@@ -194,6 +189,66 @@ class ExactPathTest(CardTest):
         self.assertEqual(logs.output + changed.output, [
             f"DEBUG:y2bridge:Checked {HAND}: matches the record",
             f"DEBUG:y2bridge:Checked {HAND}: does not match the record"])
+
+
+class OtherSpellingWithoutFingerprintTest(CardTest):
+    """An entry without a fingerprint, for a file the card lists in another case."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(HAND, SENT, {PATH: legacy()})
+        self.offer(song(cover_id=None))
+        patch = mock.patch.object(main.damaged_files, "current", return_value={})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def preview(self):
+        return main.preview(main.Ids(ids=["1"]), self.y2)
+
+    def assert_left_alone(self):
+        self.assertEqual(self.y2.files(RECORD_DIR), {HAND, "SD Card/y2bridge-record.json"})
+        self.assertEqual(self.read(HAND), SENT)
+        self.assertEqual(self.y2.read_record(), {PATH: legacy()})
+
+    def test_the_song_is_on_the_player_and_is_not_sent_again(self):
+        with mock.patch.object(self.y2, "read_start", wraps=self.y2.read_start) as read_start:
+            self.assertEqual(self.shown(), {"1": ("on", False)})
+            self.assertEqual((self.preview()["add"], self.preview()["notes"]), ([], []))
+            self.sync("1")
+        self.assertEqual({count for _, _, count in (c.args for c in read_start.call_args_list)}, {0})
+        self.assert_left_alone()
+
+    def test_a_changed_song_asks_for_the_old_copy_to_be_removed(self):
+        self.offer(song(cover_id=None, source_sig="s2"))
+        self.assertEqual(self.shown(), {"1": ("on", True)})
+        planned = self.preview()
+        self.assertEqual((planned["add"], planned["remove"], planned["notes"]), (
+            [], [], [f"Remove the old copy at {HAND} on the SD card page to send the new one"]))
+        self.sync("1")
+        self.assert_left_alone()
+
+    def test_is_listed_as_the_song_and_not_offered_for_removal(self):
+        self.assertEqual([(f["path"], f["state"], f["id"]) for f in main.card(self.y2)["files"]],
+                         [(HAND, "synced", "1")])
+        self.assertEqual(self.offered_for_removal("1"), [])
+
+    def test_the_user_can_remove_it_and_then_send_the_new_one(self):
+        self.offer(song(cover_id=None, source_sig="s2"))
+        self.remove(HAND)
+        self.assertEqual(self.y2.read_record(), {})
+        self.sync("1")
+        self.assertEqual(self.shown(), {"1": ("on", False)})
+
+    def test_matching_it_makes_it_the_apps_copy(self):
+        main.match(main.Links(links=[main.Link(path=HAND, id="1")]), self.y2)
+        self.assertEqual(list(self.y2.read_record()), [HAND])
+        self.assertEqual(self.offered_for_removal("1"), [HAND])
+
+    def test_another_song_planned_at_that_name_does_not_write_over_it(self):
+        self.offer(song("9", cover_id=None))
+        self.sync("9")
+        self.assertEqual(self.read(HAND), SENT)
+        self.assertEqual(sorted(self.y2.read_record()), sorted([PATH, "SD Card/Music/a/B/01 T (9).mp3"]))
 
 
 class TwoEntriesTest(CardTest):

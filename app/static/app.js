@@ -555,12 +555,15 @@ async function send() {
   if (!ids.length) { warnNothingTicked(); return; }
   let plan;
   await whileBusy("Checking the Y2…", async () => { plan = await api("/api/sync/preview", { ids }); });
-  if (!plan.add.length) { say("All of this is already on the Y2"); return; }
+  if (!plan.add.length && !plan.notes.length) { say("All of this is already on the Y2"); return; }
   say("");
+  const notes = plan.notes.map((note) => el("p", { textContent: note }));
+  if (!plan.add.length) { dialog("Send to Y2", ...notes); return; }
   dialog("Send to Y2",
     el("p", { textContent: "Stop playback on the Y2 before you start: it cannot write to folders of the artist it is playing." }),
     el("p", { textContent: `${plan.add.length} files, about ${(plan.bytes / 1e6).toFixed(1)} MB. `
       + `${plan.add.filter((f) => f.transcode).length} will be made smaller.` }),
+    ...notes,
     el("ul", {}, ...plan.add.map((f) => el("li", {},
       el("span", { className: "format", textContent: f.transcode
         ? `${f.from.toUpperCase()} → ${f.to.toUpperCase()}` : f.to.toUpperCase() }),

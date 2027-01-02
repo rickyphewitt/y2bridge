@@ -260,6 +260,7 @@ def match(body: Links, y2: Y2Client = Depends(player)):
     for link in body.links:
         if link.path not in files or not library.is_audio(link.path):
             raise HTTPException(400, f"Not a music file on the player: {link.path}")
+        library.forget(record, link.path)  # The user's choice replaces an entry under another spelling.
         record[link.path] = {
             "kind": "song", "id": link.id, "size": y2.size(link.path), "format": link.path.rsplit(".", 1)[-1],
             "sent": int(time.time()), "source": chosen[link.id].source_sig, "matched": True,
@@ -281,6 +282,11 @@ def space(y2: Y2Client = Depends(player)):
 
 
 def plan(ids: list[str], y2: Y2Client) -> list[library.Upload]:
+    return plan_send(ids, y2)[0]
+
+
+def plan_send(ids: list[str], y2: Y2Client) -> tuple[list[library.Upload], list[str]]:
+    """The uploads for these songs, and the old copies the user has to remove before the rest can be sent."""
     # Read Emby again, so that edits made there since the page loaded are sent.
     songs(reload=True)
     selected = pick(ids)
@@ -289,18 +295,21 @@ def plan(ids: list[str], y2: Y2Client) -> list[library.Upload]:
     files, folders = y2.walk(RECORD_DIR)
     known = songs()
     targets = library.on_card_spelling(library.target_paths(list(known.values())), folders)
-    return library.plan_uploads(selected, targets, record, files, card_check(y2), known)
+    proves = card_check(y2)
+    uploads = library.plan_uploads(selected, targets, record, files, proves, known)
+    return uploads, library.old_copies(selected, library.on_card_paths(record, files, proves), files)
 
 
 @app.post("/api/sync/preview")
 def preview(body: Ids, y2: Y2Client = Depends(player)):
-    uploads = plan(body.ids, y2)
+    uploads, old_copies = plan_send(body.ids, y2)
     damaged = damaged_files.current(songs())
     return {
         "add": [{"damaged": u.song.id in damaged, "path": u.path, "transcode": library.needs_transcode(u.song),
                  "from": u.song.extension, "to": u.path.rsplit(".", 1)[-1],
                  "missing": u.song.missing, "takes_over": u.takes_over} for u in uploads],
         "remove": [p for u in uploads for p in u.replaces],
+        "notes": [f"Remove the old copy at {p} on the SD card page to send the new one" for p in old_copies],
         "bytes": sum(library.estimated_size(u.song) for u in uploads),
     }
 
@@ -320,8 +329,10 @@ def remove_preview(body: Ids, y2: Y2Client = Depends(player)):
     proves = card_check(y2)
     record = library.on_card_paths(y2.read_record(), files, proves)
     on_device = library.sent_songs(record, files)
-    # Only files that still hold what was sent are offered for removal.
-    return {"paths": sorted(p for i in body.ids for p in on_device.get(i, []) if proves(p, p, record[p]))}
+    # Only files that still hold what was sent are offered for removal. A path the card spells differently is
+    # never offered: the card would answer for it, but that file is not the app's to delete.
+    sent = (p for i in body.ids for p in on_device.get(i, []))
+    return {"paths": sorted(p for p in sent if p in files and proves(p, p, record[p]))}
 
 
 @app.post("/api/remove")

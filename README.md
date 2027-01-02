@@ -82,7 +82,7 @@ IP addresses and local names (`nas`, `nas.local`, `.lan`, `.internal`, `.home.ar
 - Damaged files are found only among songs that are transcoded.
 - A hand-copied file that you matched is replaced if that song changes in Emby.
 - y2bridge recognizes the files it sent by their content. A file that was changed, replaced or renamed on the card is listed as added by hand and is never overwritten or removed on its own.
-- For files sent by an earlier version, and for matched files, only the name and size can be compared, and the name must match exactly, including case.
+- For files sent by an earlier version, and for matched files, only the name and size can be compared. y2bridge writes over or deletes such a file only if the name matches exactly, including case. If only the case differs, the song still counts as on the Y2; when it changes in Emby, remove the old copy on the SD card page, then send it again.
 - One source (Emby) and one firmware (Classy) so far.
 
 ## Develop

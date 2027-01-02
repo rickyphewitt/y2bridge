@@ -12,8 +12,8 @@ from . import mp3, tags
 from .damaged import DamagedFiles
 from .emby import EmbyClient
 from .fixes import FixedCovers
-from .library import (MAX_FILE_BYTES, Proves, Song, Upload, blocking_file, fingerprint, folders_above, listed_as,
-                      matches_card, needs_transcode, on_card_paths)
+from .library import (MAX_FILE_BYTES, Claim, Proves, Song, Upload, blocking_file, fingerprint, folders_above, forget,
+                      listed_as, matches_card, needs_transcode, on_card_paths)
 from .y2 import (RECORD_DIR, RECORD_PATHS, FileNotWritten, FolderNotCreated, ParentsNotCreated, PathBlocked,
                  WriteRefused, Y2Client, Y2Error, Y2Full)
 
@@ -67,10 +67,12 @@ class NotOurs(Exception):
 
 def card_check(y2: Y2Client) -> Proves:
     """Checks record entries against the files on this player."""
-    def proves(recorded: str, listed: str, entry: dict) -> bool:
-        matches = matches_card(entry, recorded, listed, y2.read_start)
-        log.debug("Checked %s: %s", listed, "matches the record" if matches else "does not match the record")
-        return matches
+    def proves(recorded: str, listed: str, entry: dict) -> Claim:
+        claim = matches_card(entry, recorded, listed, y2.read_start)
+        results = {Claim.OURS: "matches the record", Claim.HELD: "matches only by size and by name ignoring case",
+                   Claim.FOREIGN: "does not match the record"}
+        log.debug("Checked %s: %s", listed, results[claim])
+        return claim
 
     return proves
 
@@ -279,8 +281,7 @@ def run_sync(state: dict, uploads: list[Upload], emby: EmbyClient, y2: Y2Client,
 
 def _keep(record: dict, path: str, entry: dict) -> None:
     """Records the file at `path`, dropping entries that name the same file in another spelling."""
-    for old in [old for old in record if old.lower() == path.lower()]:
-        del record[old]
+    forget(record, path)
     record[path] = entry
 
 
@@ -310,6 +311,7 @@ def _delete(path: str, record: dict, files: set[str], y2: Y2Client, proves: Prov
     if path in files:
         y2.delete_file(path)
         files.discard(path)
+        forget(record, path)  # Also an entry that only held this file under another spelling.
     record.pop(path, None)
     y2.write_record(record)
     # Take along the cover this app sent, once no other file is left beside it.
